@@ -26,6 +26,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ai_task_check_enabled": True,
     "web_enabled": True,
     "web_port": 8765,
+    # LAN web login defaults; change these values before exposing the server.
+    "web_username": "admin",
+    "web_password": "mZ05pI?0p£^&",
     "daily_min_tasks": 24,
     "daily_steps_per_global": 2,
     "covered_threshold": 90,
