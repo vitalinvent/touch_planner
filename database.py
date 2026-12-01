@@ -1,0 +1,646 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    # Workload and plan layout
+    "hours_per_day": 2.0,
+    "days_per_week": 7,
+    "global_height": 20,
+    "penalty_height": 5,
+    "daily_height": 45,
+    "task_font_size": 20,
+    "top_button_height": 72,
+    "global_item_height": 35,
+    "daily_item_height": 35,
+    "penalty_item_height": 58,
+    "search_prefix": "",
+    "web_enabled": True,
+    "web_port": 8765,
+    "daily_min_tasks": 24,
+    "daily_steps_per_global": 2,
+    "covered_threshold": 90,
+    "semantic_match_threshold": 75,
+    # AI connection
+    "provider": "ollama",
+    "base_url": "http://127.0.0.1:11434",
+    "model": "qwen3:8b",
+    "api_key": "",
+    "temperature": 0.25,
+    "timeout": 180,
+    "thinking": False,
+    # Scheduler (local computer time)
+    "weekly_day": 6,
+    "weekly_time": "21:00",
+    "daily_time": "00:10",
+    "penalty_time": "23:30",
+    # Misc
+    "auto_fullscreen": True,
+}
+
+
+class Database:
+    """Small SQLite repository. Each operation gets its own connection."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    @contextmanager
+    def connection(self):
+        con = sqlite3.connect(str(self.path), timeout=20)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys = ON")
+        con.execute("PRAGMA journal_mode = WAL")
+        try:
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def _initialize(self) -> None:
+        with self.connection() as con:
+            con.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS global_tasks (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    coverage_pct REAL NOT NULL DEFAULT 0,
+                    child_task_ids TEXT NOT NULL DEFAULT '',
+                    completed_child_task_ids TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS weekly_plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    week_start TEXT NOT NULL UNIQUE,
+                    generated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS weekly_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL REFERENCES weekly_plans(id) ON DELETE CASCADE,
+                    global_task_id TEXT,
+                    text TEXT NOT NULL,
+                    day_slot INTEGER NOT NULL DEFAULT 0,
+                    estimated_hours REAL NOT NULL DEFAULT 0.5,
+                    position INTEGER NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    completed_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_date TEXT NOT NULL UNIQUE,
+                    generated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL REFERENCES daily_plans(id) ON DELETE CASCADE,
+                    weekly_task_id INTEGER,
+                    global_task_id TEXT,
+                    text TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    estimated_hours REAL NOT NULL DEFAULT 0.25,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    completed_at TEXT,
+                    rolled_forward INTEGER NOT NULL DEFAULT 0,
+                    source_daily_id INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS penalty_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    source_daily_id INTEGER,
+                    not_completed_count INTEGER NOT NULL DEFAULT 0,
+                    not_completed_ready INTEGER NOT NULL DEFAULT 0,
+                    last_seen TEXT NOT NULL,
+                    last_counted_date TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS ix_global_position ON global_tasks(position);
+                CREATE INDEX IF NOT EXISTS ix_weekly_plan ON weekly_tasks(plan_id, position);
+                CREATE INDEX IF NOT EXISTS ix_daily_plan ON daily_tasks(plan_id, position);
+                CREATE INDEX IF NOT EXISTS ix_daily_date ON daily_plans(plan_date);
+                CREATE INDEX IF NOT EXISTS ix_penalty_count ON penalty_tasks(not_completed_ready, not_completed_count DESC);
+                """
+            )
+            self._ensure_column(con, "global_tasks", "child_task_ids", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(con, "global_tasks", "completed_child_task_ids", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(con, "daily_tasks", "global_task_id", "TEXT")
+            self._ensure_column(con, "penalty_tasks", "last_counted_date", "TEXT NOT NULL DEFAULT ''")
+            for key, value in DEFAULT_SETTINGS.items():
+                con.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
+                    (key, json.dumps(value, ensure_ascii=False)),
+                )
+
+    @staticmethod
+    def _ensure_column(con: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+        existing = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    # Settings -------------------------------------------------------------
+    def get_settings(self) -> dict[str, Any]:
+        values = dict(DEFAULT_SETTINGS)
+        with self.connection() as con:
+            for row in con.execute("SELECT key, value FROM settings"):
+                try:
+                    values[row["key"]] = json.loads(row["value"])
+                except (TypeError, json.JSONDecodeError):
+                    values[row["key"]] = row["value"]
+        return values
+
+    def set_settings(self, values: dict[str, Any]) -> None:
+        with self.connection() as con:
+            for key, value in values.items():
+                con.execute(
+                    "INSERT INTO settings(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, json.dumps(value, ensure_ascii=False)),
+                )
+
+    # Global plan ----------------------------------------------------------
+    def import_global_tasks(self, tasks: Iterable[str], replace: bool = False) -> int:
+        clean = [str(x).strip() for x in tasks if str(x).strip()]
+        if not clean:
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connection() as con:
+            if replace:
+                con.execute("DELETE FROM global_tasks")
+                con.execute("DELETE FROM weekly_tasks")
+                con.execute("DELETE FROM weekly_plans")
+                con.execute("DELETE FROM daily_plans")
+                con.execute("DELETE FROM penalty_tasks")
+            existing = {
+                row[0].strip().casefold()
+                for row in con.execute("SELECT text FROM global_tasks")
+            }
+            position = con.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM global_tasks").fetchone()[0]
+            inserted = 0
+            for text in clean:
+                key = text.casefold()
+                if key in existing:
+                    continue
+                import uuid
+                con.execute(
+                    "INSERT INTO global_tasks(id, text, position, coverage_pct, created_at) VALUES(?, ?, ?, 0, ?)",
+                    (uuid.uuid4().hex, text, position, now),
+                )
+                existing.add(key)
+                position += 1
+                inserted += 1
+        return inserted
+
+    def global_tasks(self) -> list[dict[str, Any]]:
+        with self.connection() as con:
+            rows = con.execute(
+                "SELECT id, text, position, coverage_pct, child_task_ids, completed_child_task_ids "
+                "FROM global_tasks ORDER BY position, id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def last_completed_global_task_id(self) -> str | None:
+        with self.connection() as con:
+            row = con.execute(
+                """SELECT global_task_id FROM daily_tasks
+                   WHERE global_task_id IS NOT NULL AND completed=1
+                   ORDER BY completed_at DESC, id DESC LIMIT 1"""
+            ).fetchone()
+        return str(row[0]) if row else None
+
+    def refresh_child_coverage(self) -> dict[str, float]:
+        updates: dict[str, float] = {}
+        with self.connection() as con:
+            rows = con.execute(
+                "SELECT id, child_task_ids, completed_child_task_ids FROM global_tasks"
+            ).fetchall()
+            for row in rows:
+                all_ids = [x for x in str(row["child_task_ids"] or "").split(",") if x.strip()]
+                done_ids = {x for x in str(row["completed_child_task_ids"] or "").split(",") if x.strip()}
+                if all_ids:
+                    pct = len(done_ids.intersection(all_ids)) * 100.0 / len(all_ids)
+                    con.execute("UPDATE global_tasks SET coverage_pct=? WHERE id=?", (pct, row["id"]))
+                    updates[str(row["id"])] = pct
+        return updates
+
+    def update_global_coverage(self, updates: dict[str, float]) -> None:
+        with self.connection() as con:
+            for task_id, coverage in updates.items():
+                con.execute(
+                    "UPDATE global_tasks SET coverage_pct=? WHERE id=?",
+                    (max(0.0, min(100.0, float(coverage))), task_id),
+                )
+
+    def global_progress(self) -> float:
+        with self.connection() as con:
+            row = con.execute(
+                "SELECT COALESCE(AVG(coverage_pct), 0) AS p FROM global_tasks"
+            ).fetchone()
+        return float(row["p"] or 0)
+
+    # Weekly plan ----------------------------------------------------------
+    def replace_weekly_plan(self, week_start: str, items: list[dict[str, Any]]) -> int:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connection() as con:
+            old = con.execute("SELECT id FROM weekly_plans WHERE week_start=?", (week_start,)).fetchone()
+            if old:
+                con.execute("DELETE FROM weekly_plans WHERE id=?", (old["id"],))
+            cur = con.execute(
+                "INSERT INTO weekly_plans(week_start, generated_at) VALUES(?, ?)",
+                (week_start, now),
+            )
+            plan_id = int(cur.lastrowid)
+            for pos, item in enumerate(items):
+                con.execute(
+                    """INSERT INTO weekly_tasks
+                       (plan_id, global_task_id, text, day_slot, estimated_hours, position)
+                       VALUES(?, ?, ?, ?, ?, ?)""",
+                    (
+                        plan_id,
+                        item.get("global_id"),
+                        str(item["text"]).strip(),
+                        int(item.get("day_slot", 0)),
+                        max(0.05, float(item.get("estimated_hours", 0.5))),
+                        pos,
+                    ),
+                )
+        return plan_id
+
+    def weekly_plan(self, week_start: str) -> dict[str, Any] | None:
+        with self.connection() as con:
+            plan = con.execute(
+                "SELECT id, week_start, generated_at FROM weekly_plans WHERE week_start=?",
+                (week_start,),
+            ).fetchone()
+            if not plan:
+                return None
+            tasks = con.execute(
+                """SELECT id, global_task_id, text, day_slot, estimated_hours, position, completed
+                   FROM weekly_tasks WHERE plan_id=? ORDER BY position, id""",
+                (plan["id"],),
+            ).fetchall()
+        return {"id": plan["id"], "week_start": plan["week_start"], "tasks": [dict(x) for x in tasks]}
+
+    def weekly_progress(self, week_start: str) -> float:
+        plan = self.weekly_plan(week_start)
+        if not plan or not plan["tasks"]:
+            return 0.0
+        return sum(1 for x in plan["tasks"] if x["completed"]) * 100.0 / len(plan["tasks"])
+
+    def set_weekly_task_completion(self, task_id: int, completed: bool) -> None:
+        with self.connection() as con:
+            con.execute(
+                "UPDATE weekly_tasks SET completed=?, completed_at=? WHERE id=?",
+                (int(completed), datetime.now().isoformat(timespec="seconds") if completed else None, task_id),
+            )
+
+    # Daily plan -----------------------------------------------------------
+    def daily_plan(self, plan_date: str) -> dict[str, Any] | None:
+        with self.connection() as con:
+            plan = con.execute(
+                "SELECT id, plan_date, generated_at FROM daily_plans WHERE plan_date=?",
+                (plan_date,),
+            ).fetchone()
+            if not plan:
+                return None
+            tasks = con.execute(
+                """SELECT id, weekly_task_id, global_task_id, text, position, estimated_hours, completed,
+                          completed_at, rolled_forward, source_daily_id
+                   FROM daily_tasks WHERE plan_id=? ORDER BY position, id""",
+                (plan["id"],),
+            ).fetchall()
+        return {"id": plan["id"], "date": plan["plan_date"], "tasks": [dict(x) for x in tasks]}
+
+    def overdue_daily_tasks(self, before_date: str) -> list[dict[str, Any]]:
+        with self.connection() as con:
+            rows = con.execute(
+                """SELECT dt.id, dt.weekly_task_id, dt.global_task_id, dt.text, dt.estimated_hours, dp.plan_date
+                   FROM daily_tasks dt JOIN daily_plans dp ON dp.id=dt.plan_id
+                   WHERE dp.plan_date < ? AND dt.completed=0 AND dt.rolled_forward=0
+                   ORDER BY dp.plan_date, dt.position""",
+                (before_date,),
+            ).fetchall()
+        return [dict(x) for x in rows]
+
+    def mark_rolled_forward(self, ids: Iterable[int]) -> None:
+        ids = list(ids)
+        if not ids:
+            return
+        with self.connection() as con:
+            con.executemany("UPDATE daily_tasks SET rolled_forward=1 WHERE id=?", [(x,) for x in ids])
+
+    def historical_uncompleted_daily_tasks(self, before_date: str) -> list[dict[str, Any]]:
+        """All missed historical rows, including source rows already rolled to another day."""
+        with self.connection() as con:
+            rows = con.execute(
+                """SELECT dt.id, dt.weekly_task_id, dt.global_task_id, dt.text, dt.estimated_hours, dp.plan_date
+                   FROM daily_tasks dt JOIN daily_plans dp ON dp.id=dt.plan_id
+                   WHERE dp.plan_date < ? AND dt.completed=0
+                   ORDER BY dp.plan_date, dt.position""",
+                (before_date,),
+            ).fetchall()
+        return [dict(x) for x in rows]
+
+    def uncompleted_daily_tasks_for_date(self, plan_date: str) -> list[dict[str, Any]]:
+        with self.connection() as con:
+            rows = con.execute(
+                """SELECT dt.id, dt.global_task_id, dt.text, dt.estimated_hours
+                   FROM daily_tasks dt JOIN daily_plans dp ON dp.id=dt.plan_id
+                   WHERE dp.plan_date=? AND dt.completed=0
+                   ORDER BY dt.position, dt.id""",
+                (plan_date,),
+            ).fetchall()
+        return [dict(x) for x in rows]
+
+    def global_child_materials(self, global_id: str) -> list[dict[str, Any]]:
+        with self.connection() as con:
+            rows = con.execute(
+                "SELECT id, text, completed FROM daily_tasks WHERE global_task_id=? ORDER BY id",
+                (global_id,),
+            ).fetchall()
+        return [dict(x) for x in rows]
+
+    def replace_daily_plan(
+        self,
+        plan_date: str,
+        carried: list[dict[str, Any]],
+        generated: list[dict[str, Any]],
+    ) -> int:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connection() as con:
+            old = con.execute("SELECT id FROM daily_plans WHERE plan_date=?", (plan_date,)).fetchone()
+            if old:
+                con.execute("DELETE FROM daily_plans WHERE id=?", (old["id"],))
+            cur = con.execute(
+                "INSERT INTO daily_plans(plan_date, generated_at) VALUES(?, ?)",
+                (plan_date, now),
+            )
+            plan_id = int(cur.lastrowid)
+            position = 0
+            for item in carried:
+                con.execute(
+                    """INSERT INTO daily_tasks
+                       (plan_id, weekly_task_id, global_task_id, text, position, estimated_hours, source_daily_id)
+                       VALUES(?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        plan_id,
+                        item.get("weekly_task_id"),
+                        item.get("global_task_id"),
+                        str(item["text"]).strip(),
+                        position,
+                        max(0.05, float(item.get("estimated_hours", 0.25))),
+                        item.get("id"),
+                    ),
+                )
+                position += 1
+            for item in generated:
+                con.execute(
+                    """INSERT INTO daily_tasks
+                       (plan_id, weekly_task_id, global_task_id, text, position, estimated_hours)
+                       VALUES(?, ?, ?, ?, ?, ?)""",
+                    (
+                        plan_id,
+                        item.get("weekly_task_id"),
+                        item.get("global_task_id"),
+                        str(item["text"]).strip(),
+                        position,
+                        max(0.05, float(item.get("estimated_hours", 0.25))),
+                    ),
+                )
+                position += 1
+            child_rows = con.execute(
+                "SELECT id, global_task_id FROM daily_tasks WHERE plan_id=? AND global_task_id IS NOT NULL",
+                (plan_id,),
+            ).fetchall()
+            for child in child_rows:
+                row = con.execute("SELECT child_task_ids FROM global_tasks WHERE id=?", (child["global_task_id"],)).fetchone()
+                if not row:
+                    continue
+                ids = [x for x in str(row[0] or "").split(",") if x]
+                child_id = str(child["id"])
+                if child_id not in ids:
+                    ids.append(child_id)
+                    con.execute("UPDATE global_tasks SET child_task_ids=? WHERE id=?", (",".join(ids), child["global_task_id"]))
+        return plan_id
+
+    def ensure_daily_plan_row(self, plan_date: str) -> int:
+        with self.connection() as con:
+            row = con.execute("SELECT id FROM daily_plans WHERE plan_date=?", (plan_date,)).fetchone()
+            if row:
+                return int(row[0])
+            cur = con.execute(
+                "INSERT INTO daily_plans(plan_date, generated_at) VALUES(?, ?)",
+                (plan_date, datetime.now().isoformat(timespec="seconds")),
+            )
+            return int(cur.lastrowid)
+
+    def append_daily_tasks(self, plan_date: str, generated: list[dict[str, Any]]) -> int:
+        if not generated:
+            self.ensure_daily_plan_row(plan_date)
+            return 0
+        with self.connection() as con:
+            plan = con.execute("SELECT id FROM daily_plans WHERE plan_date=?", (plan_date,)).fetchone()
+            if not plan:
+                cur = con.execute(
+                    "INSERT INTO daily_plans(plan_date, generated_at) VALUES(?, ?)",
+                    (plan_date, datetime.now().isoformat(timespec="seconds")),
+                )
+                plan_id = int(cur.lastrowid)
+            else:
+                plan_id = int(plan[0])
+            position = int(con.execute(
+                "SELECT COALESCE(MAX(position), -1)+1 FROM daily_tasks WHERE plan_id=?", (plan_id,)
+            ).fetchone()[0])
+            inserted = 0
+            for item in generated:
+                text = str(item.get("text", "")).strip()
+                if not text:
+                    continue
+                cur = con.execute(
+                    """INSERT INTO daily_tasks
+                       (plan_id, weekly_task_id, global_task_id, text, position, estimated_hours, source_daily_id)
+                       VALUES(?, ?, ?, ?, ?, ?, ?)""",
+                    (plan_id, item.get("weekly_task_id"), item.get("global_task_id"), text,
+                     position, max(0.05, float(item.get("estimated_hours", 0.25))), item.get("id")),
+                )
+                child_id = str(cur.lastrowid)
+                global_id = item.get("global_task_id")
+                if global_id:
+                    row = con.execute(
+                        "SELECT child_task_ids, completed_child_task_ids FROM global_tasks WHERE id=?", (global_id,)
+                    ).fetchone()
+                    if row:
+                        ids = [x for x in str(row[0] or "").split(",") if x]
+                        completed_ids = [x for x in str(row[1] or "").split(",") if x]
+                        # A carried row is a replacement for its old daily ID, not
+                        # an additional child action in the global progress ratio.
+                        source_id = str(item.get("id", ""))
+                        if source_id:
+                            ids = [x for x in ids if x != source_id]
+                            completed_ids = [x for x in completed_ids if x != source_id]
+                        if child_id not in ids:
+                            ids.append(child_id)
+                        con.execute(
+                            "UPDATE global_tasks SET child_task_ids=?, completed_child_task_ids=? WHERE id=?",
+                            (",".join(ids), ",".join(completed_ids), global_id),
+                        )
+                inserted += 1
+                position += 1
+        return inserted
+
+    def toggle_daily_task(self, task_id: int) -> bool:
+        with self.connection() as con:
+            row = con.execute("SELECT completed, global_task_id FROM daily_tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                return False
+            completed = not bool(row["completed"])
+            con.execute(
+                "UPDATE daily_tasks SET completed=?, completed_at=? WHERE id=?",
+                (int(completed), datetime.now().isoformat(timespec="seconds") if completed else None, task_id),
+            )
+            global_id = row["global_task_id"]
+            if global_id:
+                parent = con.execute(
+                    "SELECT child_task_ids, completed_child_task_ids FROM global_tasks WHERE id=?", (global_id,)
+                ).fetchone()
+                if parent:
+                    all_ids = [x for x in str(parent["child_task_ids"] or "").split(",") if x]
+                    done_ids = [x for x in str(parent["completed_child_task_ids"] or "").split(",") if x]
+                    child_id = str(task_id)
+                    if completed and child_id not in done_ids:
+                        done_ids.append(child_id)
+                    elif not completed:
+                        done_ids = [x for x in done_ids if x != child_id]
+                    pct = len(set(done_ids).intersection(all_ids)) * 100.0 / len(all_ids) if all_ids else 0.0
+                    con.execute(
+                        "UPDATE global_tasks SET completed_child_task_ids=?, coverage_pct=? WHERE id=?",
+                        (",".join(done_ids), pct, global_id),
+                    )
+            weekly_id = con.execute(
+                "SELECT weekly_task_id FROM daily_tasks WHERE id=?", (task_id,)
+            ).fetchone()[0]
+            if weekly_id is not None:
+                linked = con.execute(
+                    "SELECT COUNT(*) AS n, SUM(CASE WHEN completed=1 THEN 1 ELSE 0 END) AS done "
+                    "FROM daily_tasks WHERE weekly_task_id=? AND rolled_forward=0",
+                    (weekly_id,),
+                ).fetchone()
+                is_done = linked["n"] > 0 and linked["done"] == linked["n"]
+                con.execute(
+                    "UPDATE weekly_tasks SET completed=?, completed_at=? WHERE id=?",
+                    (
+                        int(is_done),
+                        datetime.now().isoformat(timespec="seconds") if is_done else None,
+                        weekly_id,
+                    ),
+                )
+        return completed
+
+    def completed_materials(self, limit: int = 300) -> list[dict[str, Any]]:
+        with self.connection() as con:
+            rows = con.execute(
+                """SELECT dt.text, dp.plan_date
+                   FROM daily_tasks dt JOIN daily_plans dp ON dp.id=dt.plan_id
+                   WHERE dt.completed=1 ORDER BY dp.plan_date DESC, dt.id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(x) for x in rows]
+
+    def pending_daily_materials(self, limit: int = 300) -> list[dict[str, Any]]:
+        with self.connection() as con:
+            rows = con.execute(
+                """SELECT dt.id, dt.text, dp.plan_date
+                   FROM daily_tasks dt JOIN daily_plans dp ON dp.id=dt.plan_id
+                   WHERE dt.completed=0 ORDER BY dp.plan_date DESC, dt.id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(x) for x in rows]
+
+    def daily_progress(self, plan_date: str) -> float:
+        plan = self.daily_plan(plan_date)
+        if not plan or not plan["tasks"]:
+            return 0.0
+        return sum(1 for x in plan["tasks"] if x["completed"]) * 100.0 / len(plan["tasks"])
+
+    # Not-completed / penalty list ----------------------------------------
+    def penalty_tasks(self, include_ready: bool = False) -> list[dict[str, Any]]:
+        query = "SELECT id, text, source_daily_id, not_completed_count, not_completed_ready, last_seen FROM penalty_tasks"
+        if not include_ready:
+            query += " WHERE not_completed_ready=0"
+        query += " ORDER BY not_completed_ready ASC, not_completed_count DESC, last_seen DESC"
+        with self.connection() as con:
+            rows = con.execute(query).fetchall()
+        return [dict(x) for x in rows]
+
+    def add_or_refresh_penalty(self, text: str, source_daily_id: int | None = None, count_date: str | None = None) -> int:
+        text = text.strip()
+        if not text:
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        count_date = count_date or now[:10]
+        with self.connection() as con:
+            cur = con.execute(
+                "INSERT INTO penalty_tasks(text, source_daily_id, not_completed_count, not_completed_ready, last_seen, last_counted_date, created_at) "
+                "VALUES(?, ?, 1, 0, ?, ?, ?)",
+                (text, source_daily_id, now, count_date, now),
+            )
+            return int(cur.lastrowid)
+
+    def increment_penalty_for_day(self, penalty_id: int, source_daily_id: int, day_key: str) -> bool:
+        with self.connection() as con:
+            cur = con.execute(
+                """UPDATE penalty_tasks
+                   SET not_completed_count=not_completed_count+1, last_seen=?,
+                       last_counted_date=?, source_daily_id=?
+                   WHERE id=? AND not_completed_ready=0 AND last_counted_date<>?""",
+                (datetime.now().isoformat(timespec="seconds"), day_key, source_daily_id, penalty_id, day_key),
+            )
+            return cur.rowcount > 0
+
+    def increment_penalty(self, penalty_id: int, amount: int = 1) -> None:
+        with self.connection() as con:
+            con.execute(
+                "UPDATE penalty_tasks SET not_completed_count=not_completed_count+?, last_seen=? WHERE id=? AND not_completed_ready=0",
+                (amount, datetime.now().isoformat(timespec="seconds"), penalty_id),
+            )
+
+    def set_penalty_ready(self, penalty_id: int, ready: bool = True) -> None:
+        with self.connection() as con:
+            con.execute(
+                "UPDATE penalty_tasks SET not_completed_ready=? WHERE id=?",
+                (int(ready), penalty_id),
+            )
+
+    def summary_counts(self) -> dict[str, int]:
+        with self.connection() as con:
+            global_count = con.execute("SELECT COUNT(*) FROM global_tasks").fetchone()[0]
+            penalty_count = con.execute(
+                "SELECT COUNT(*) FROM penalty_tasks WHERE not_completed_ready=0"
+            ).fetchone()[0]
+            daily_count = con.execute(
+                """SELECT COUNT(*) FROM daily_tasks dt
+                   JOIN daily_plans dp ON dp.id=dt.plan_id
+                   WHERE dp.plan_date=date('now','localtime') AND dt.completed=0"""
+            ).fetchone()[0]
+        return {"global": int(global_count), "penalty": int(penalty_count), "pending": int(daily_count)}

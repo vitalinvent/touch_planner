@@ -1,0 +1,895 @@
+from __future__ import annotations
+
+import csv
+import os
+import sys
+import threading
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRect, QTime
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QPalette, QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPushButton, QProgressBar, QScrollArea, QSizePolicy,
+    QSpinBox, QStackedWidget, QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
+    QStyle, QStyleOptionButton, QStylePainter,
+)
+from PySide6.QtCore import QUrl
+
+from database import Database
+from planner import Planner, WEEKDAY_NAMES, week_start_for
+from event_log import log_event
+from web_server import create_server, local_lan_ip
+
+APP_DIR = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get("TOUCH_PLANNER_DB", str(APP_DIR / "data" / "planner.sqlite3")))
+
+
+class JobWorker(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, func: Callable[[], Any]):
+        super().__init__()
+        self.func = func
+
+    def run(self) -> None:
+        try:
+            self.succeeded.emit(self.func())
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SettingsDialog(QDialog):
+    """Touch-first full-screen settings dialog."""
+
+    def __init__(self, settings: dict[str, Any], parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Настройки")
+        self.setMinimumSize(720, 520)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+        tabs = QTabWidget()
+        root.addWidget(tabs, 1)
+
+        general = QWidget()
+        form = QFormLayout(general)
+        form.setHorizontalSpacing(18)
+        form.setVerticalSpacing(12)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.hours = self._double(settings, "hours_per_day", 0.25, 16, 0.25, 2)
+        self.days = self._spin(settings, "days_per_week", 1, 7, 7)
+        self.font_size = self._spin(settings, "task_font_size", 10, 42, 20)
+        self.covered = self._spin(settings, "covered_threshold", 50, 100, 90)
+        self.match = self._spin(settings, "semantic_match_threshold", 40, 100, 75)
+        self.minimum = self._spin(settings, "daily_min_tasks", 1, 100, 24)
+        self.steps = self._spin(settings, "daily_steps_per_global", 1, 8, 2)
+        self.top_height = self._spin(settings, "top_button_height", 44, 180, 72)
+        self.global_item_height = self._spin(settings, "global_item_height", 25, 180, 35)
+        self.daily_item_height = self._spin(settings, "daily_item_height", 25, 180, 35)
+        self.penalty_height = self._spin(settings, "penalty_item_height", 30, 180, 58)
+        self.search_prefix = QLineEdit(str(settings.get("search_prefix", "")))
+        fields = [
+            ("Часов на день", self.hours),
+            ("Дней планирования в неделю", self.days),
+            ("Размер текста задач", self.font_size),
+            ("Порог покрытия глобальной темы, %", self.covered),
+            ("Порог смыслового совпадения, %", self.match),
+            ("Минимум задач в дневном списке", self.minimum),
+            ("Подзадач от одной глобальной темы", self.steps),
+            ("Высота верхних кнопок, px", self.top_height),
+            ("Высота строк общего списка, px", self.global_item_height),
+            ("Высота строк дневного списка, px", self.daily_item_height),
+            ("Высота блока штрафа, px", self.penalty_height),
+            ("Строка перед текстом поиска Google", self.search_prefix),
+        ]
+        for label, control in fields:
+            form.addRow(label, control)
+        note = QLabel(
+            "Списки занимают всю доступную площадь. Высота строки задаётся как минимум: "
+            "длинный текст может занять несколько строк. Дневной список дозаполняется "
+            "нейросетью до указанного минимума либо до исчерпания дневного лимита часов."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("settingsNote")
+        form.addRow(note)
+        tabs.addTab(self._scroll_page(general), "Экран и план")
+
+        ai = QWidget()
+        ai_form = QFormLayout(ai)
+        ai_form.setVerticalSpacing(12)
+        self.provider = QComboBox()
+        self.provider.addItem("Ollama", "ollama")
+        self.provider.addItem("OpenAI-совместимый API", "openai")
+        self.provider.setCurrentIndex(max(0, self.provider.findData(settings.get("provider", "ollama"))))
+        self.base_url = QLineEdit(str(settings.get("base_url", "http://127.0.0.1:11434")))
+        self.model = QLineEdit(str(settings.get("model", "qwen3:8b")))
+        self.api_key = QLineEdit(str(settings.get("api_key", "")))
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.temp = self._double(settings, "temperature", 0, 2, 0.05, 0.25)
+        self.timeout = self._spin(settings, "timeout", 20, 900, 180)
+        self.thinking = QCheckBox("Включить thinking")
+        self.thinking.setChecked(bool(settings.get("thinking", False)))
+        for label, control in [
+            ("Провайдер", self.provider), ("Base URL", self.base_url),
+            ("Модель", self.model), ("API key", self.api_key),
+            ("Temperature", self.temp), ("Тайм-аут, сек.", self.timeout),
+            ("Режим рассуждения", self.thinking),
+        ]:
+            ai_form.addRow(label, control)
+        ai_note = QLabel(
+            "Ollama: например http://127.0.0.1:11434. Для OpenAI-compatible укажите сервер с /v1. "
+            "Если модель недоступна, приложение создаст простые резервные шаги локально."
+        )
+        ai_note.setWordWrap(True)
+        ai_note.setObjectName("settingsNote")
+        ai_form.addRow(ai_note)
+        tabs.addTab(self._scroll_page(ai), "Нейросеть")
+
+        schedule = QWidget()
+        schedule_form = QFormLayout(schedule)
+        schedule_form.setVerticalSpacing(12)
+        self.weekday = QComboBox()
+        for i, name in enumerate(WEEKDAY_NAMES):
+            self.weekday.addItem(name, i)
+        self.weekday.setCurrentIndex(max(0, min(6, int(settings.get("weekly_day", 6)))))
+        self.week_time = self._time(settings.get("weekly_time", "21:00"))
+        self.day_time = self._time(settings.get("daily_time", "00:10"))
+        self.penalty_time = self._time(settings.get("penalty_time", "23:30"))
+        schedule_form.addRow("День недельного цикла", self.weekday)
+        schedule_form.addRow("Время недельного цикла", self.week_time)
+        schedule_form.addRow("Время дополнения дневного списка", self.day_time)
+        schedule_form.addRow("Время проверки покрытия и штрафов", self.penalty_time)
+        sched_note = QLabel("Циклы выполняются, пока приложение запущено. Время берётся из системных часов компьютера.")
+        sched_note.setWordWrap(True)
+        sched_note.setObjectName("settingsNote")
+        schedule_form.addRow(sched_note)
+        tabs.addTab(self._scroll_page(schedule), "Расписание")
+
+        web_page = QWidget()
+        web_form = QFormLayout(web_page)
+        web_form.setVerticalSpacing(12)
+        self.web_enabled = QCheckBox("Запустить веб-интерфейс в локальной сети")
+        self.web_enabled.setChecked(bool(settings.get("web_enabled", True)))
+        self.web_port = self._spin(settings, "web_port", 1024, 65535, 8765)
+        web_form.addRow(self.web_enabled)
+        web_form.addRow("Порт веб-интерфейса", self.web_port)
+        web_note = QLabel("Открывайте http://IP_ЭТОГО_КОМПЬЮТЕРА:ПОРТ с другого устройства в той же сети. "
+                          "Доступ без пароля; не публикуйте порт в интернете и используйте только доверенную локальную сеть.")
+        web_note.setWordWrap(True)
+        web_note.setObjectName("settingsNote")
+        web_form.addRow(web_note)
+        tabs.addTab(self._scroll_page(web_page), "Веб-доступ")
+
+        footer = QHBoxLayout()
+        footer.setSpacing(12)
+        self.cancel_button = QPushButton("ОТМЕНА")
+        self.save_button = QPushButton("СОХРАНИТЬ")
+        for button in (self.cancel_button, self.save_button):
+            button.setMinimumHeight(64)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.cancel_button.clicked.connect(self.reject)
+        self.save_button.clicked.connect(self.accept)
+        footer.addWidget(self.cancel_button, 1)
+        footer.addWidget(self.save_button, 1)
+        root.addLayout(footer)
+        self.setStyleSheet(DIALOG_STYLE)
+
+    @staticmethod
+    def _scroll_page(page: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        return scroll
+
+    @staticmethod
+    def _spin(settings: dict[str, Any], key: str, minimum: int, maximum: int, default: int) -> QSpinBox:
+        control = QSpinBox()
+        control.setRange(minimum, maximum)
+        control.setValue(int(settings.get(key, default)))
+        return control
+
+    @staticmethod
+    def _double(settings: dict[str, Any], key: str, minimum: float, maximum: float,
+                step: float, default: float) -> QDoubleSpinBox:
+        control = QDoubleSpinBox()
+        control.setRange(minimum, maximum)
+        control.setSingleStep(step)
+        control.setDecimals(2)
+        control.setValue(float(settings.get(key, default)))
+        return control
+
+    @staticmethod
+    def _time(value: Any) -> QTimeEdit:
+        control = QTimeEdit(QTime.fromString(str(value), "HH:mm"))
+        control.setDisplayFormat("HH:mm")
+        return control
+
+    def values(self) -> dict[str, Any]:
+        return {
+            "hours_per_day": self.hours.value(), "days_per_week": self.days.value(),
+            "task_font_size": self.font_size.value(), "covered_threshold": self.covered.value(),
+            "semantic_match_threshold": self.match.value(), "daily_min_tasks": self.minimum.value(),
+            "daily_steps_per_global": self.steps.value(), "top_button_height": self.top_height.value(),
+            "global_item_height": self.global_item_height.value(), "daily_item_height": self.daily_item_height.value(),
+            "penalty_item_height": self.penalty_height.value(), "search_prefix": self.search_prefix.text(),
+            "web_enabled": self.web_enabled.isChecked(), "web_port": self.web_port.value(),
+            "provider": self.provider.currentData(),
+            "base_url": self.base_url.text().strip(), "model": self.model.text().strip(),
+            "api_key": self.api_key.text().strip(), "temperature": self.temp.value(),
+            "timeout": self.timeout.value(), "thinking": self.thinking.isChecked(),
+            "weekly_day": int(self.weekday.currentData()),
+            "weekly_time": self.week_time.time().toString("HH:mm"),
+            "daily_time": self.day_time.time().toString("HH:mm"),
+            "penalty_time": self.penalty_time.time().toString("HH:mm"),
+        }
+
+
+class WrapButton(QPushButton):
+    """Button which paints a wrapped label, unlike the default one-line QPushButton."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        painter = QStylePainter(self)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        painter.drawControl(QStyle.ControlElement.CE_PushButtonBevel, option)
+        rect = self.rect().adjusted(14, 3, -14, -3)
+        painter.setPen(self.palette().color(QPalette.ColorRole.ButtonText))
+        painter.setFont(self.font())
+        flags = int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap)
+        painter.drawText(rect, flags, self.text())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        if self.width() < 60:
+            return
+        text_rect = QRect(0, 0, max(40, self.width() - 30), 2000)
+        needed = self.fontMetrics().boundingRect(text_rect, Qt.TextFlag.TextWordWrap, self.text()).height() + 10
+        needed = max(int(getattr(self, "base_item_height", 35)), needed)
+        if needed != self.minimumHeight():
+            self.setMinimumHeight(needed)
+
+
+class GlobalPlanView(QFrame):
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(5, 3, 5, 3)
+        root.setSpacing(3)
+        header = QHBoxLayout()
+        self.progress_label = QLabel("0%")
+        self.progress_label.setObjectName("tinyMeta")
+        header.addStretch(1)
+        header.addWidget(self.progress_label)
+        root.addLayout(header)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(4)
+        root.addWidget(self.bar)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.container = QWidget()
+        self.items_layout = QVBoxLayout(self.container)
+        self.items_layout.setContentsMargins(2, 3, 2, 3)
+        self.items_layout.setSpacing(4)
+        self.scroll.setWidget(self.container)
+        root.addWidget(self.scroll, 1)
+
+    def set_content(self, items: list[dict[str, Any]], progress: float, font_size: int,
+                    item_height: int, focus_id: str | None) -> None:
+        self.progress_label.setText(f"{progress:.0f}%")
+        self.bar.setValue(max(0, min(100, int(progress))))
+        while self.items_layout.count():
+            item = self.items_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+        focus_widget = None
+        for row in items:
+            text = str(row.get("text", ""))
+            label = QLabel(text)
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+            label.setMinimumHeight(max(25, int(item_height)))
+            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            label.setFont(QFont("Sans Serif", max(9, int(font_size * 0.82))))
+            pct = float(row.get("coverage_pct", 0))
+            border = "2px solid #c0b49a" if focus_id and str(row.get("id")) == focus_id else "1px solid #45534a"
+            label.setStyleSheet(
+                f"background:{coverage_color(pct)}; color:#f2f4ef; border:{border}; "
+                "border-radius:6px; padding:5px 9px;"
+            )
+            label.setToolTip(text)
+            self.items_layout.addWidget(label)
+            if focus_id and str(row.get("id")) == focus_id:
+                focus_widget = label
+        self.items_layout.addStretch(1)
+        if not items:
+            empty = QLabel("Загрузите CSV с глобальными задачами")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setObjectName("emptyHint")
+            self.items_layout.insertWidget(0, empty)
+        if focus_widget:
+            QTimer.singleShot(0, lambda w=focus_widget: self._center_widget(w))
+        else:
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def _center_widget(self, widget: QWidget) -> None:
+        bar = self.scroll.verticalScrollBar()
+        top = widget.mapTo(self.container, widget.rect().topLeft()).y()
+        target = top - max(0, (self.scroll.viewport().height() - widget.height()) // 2)
+        bar.setValue(max(bar.minimum(), min(bar.maximum(), target)))
+
+
+class DailyPlanView(QFrame):
+    task_toggled = Signal(int)
+    task_search_requested = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(5, 3, 5, 3)
+        root.setSpacing(3)
+        header = QHBoxLayout()
+        self.progress = QLabel("0%")
+        self.progress.setObjectName("tinyMeta")
+        header.addStretch(1)
+        header.addWidget(self.progress)
+        root.addLayout(header)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(4)
+        root.addWidget(self.bar)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.container = QWidget()
+        self.items_layout = QVBoxLayout(self.container)
+        self.items_layout.setContentsMargins(2, 3, 2, 3)
+        self.items_layout.setSpacing(4)
+        self.scroll.setWidget(self.container)
+        root.addWidget(self.scroll, 1)
+
+    def set_tasks(self, tasks: list[dict[str, Any]], font_size: int, item_height: int, search_mode: bool = False) -> None:
+        done = sum(1 for x in tasks if bool(x.get("completed")))
+        pct = done * 100 / len(tasks) if tasks else 0
+        self.progress.setText(f"{pct:.0f}%")
+        self.bar.setValue(int(pct))
+        while self.items_layout.count():
+            item = self.items_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+        if not tasks:
+            empty = QLabel("Нет задач. Нажмите «ДЕНЬ» для заполнения списка.")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setObjectName("emptyHint")
+            self.items_layout.addWidget(empty)
+            return
+        for task in tasks:
+            btn = WrapButton(str(task["text"]))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.base_item_height = max(25, int(item_height))
+            btn.setMinimumHeight(btn.base_item_height)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            btn.setFont(QFont("Sans Serif", max(9, int(font_size * 0.82)), QFont.Weight.Medium))
+            btn.setToolTip(str(task["text"]))
+            if bool(task.get("completed")):
+                btn.setStyleSheet(
+                    "QPushButton { background:#687f70; color:#f0f4ef; border:1px solid #829889; "
+                    "border-radius:8px; padding:4px 8px; text-align:left; } "
+                    "QPushButton:pressed { background:#789181; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background:#8b715a; color:#fff5e9; border:1px solid #a48a71; "
+                    "border-radius:8px; padding:4px 8px; text-align:left; } "
+                    "QPushButton:pressed { background:#a18162; }"
+                )
+            if search_mode:
+                btn.clicked.connect(lambda checked=False, text=str(task["text"]): self.task_search_requested.emit(text))
+            else:
+                btn.clicked.connect(lambda checked=False, task_id=int(task["id"]): self.task_toggled.emit(task_id))
+            self.items_layout.addWidget(btn)
+
+
+class PenaltyFooter(QFrame):
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("penaltyFooter")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 4, 8, 4)
+        root.setSpacing(2)
+        self.task = QLabel("—")
+        self.task.setWordWrap(True)
+        self.task.setObjectName("penaltyText")
+        root.addWidget(self.task, 1)
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        self.amount = QLabel("ШТРАФ  0")
+        self.amount.setObjectName("penaltyAmount")
+        bottom.addWidget(self.amount)
+        root.addLayout(bottom)
+
+    def set_penalty(self, item: dict[str, Any] | None, font_size: int) -> None:
+        if item:
+            self.task.setText(str(item["text"]))
+            self.task.setToolTip(str(item["text"]))
+            self.amount.setText(f"ШТРАФ  ×{int(item['not_completed_count'])}")
+        else:
+            self.task.setText("Нет повторяющихся невыполненных задач")
+            self.task.setToolTip("")
+            self.amount.setText("ШТРАФ  0")
+        self.task.setFont(QFont("Sans Serif", max(10, int(font_size * 0.7))))
+        self.amount.setFont(QFont("Sans Serif", max(12, int(font_size * 0.8)), QFont.Weight.Bold))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.db = Database(DB_PATH)
+        self.planner = Planner(self.db)
+        self.worker: JobWorker | None = None
+        self._running_jobs = False
+        self.operation_lock = threading.Lock()
+        self.web_server = None
+        self.web_thread: Any = None
+        self.setWindowTitle("")
+        self.resize(1024, 600)
+        self.setMinimumSize(640, 420)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        self.csv_btn = self._top_button("ЗАГРУЗКА")
+        self.global_btn = self._top_button("ОБЩИЕ", checkable=True)
+        self.daily_btn = self._top_button("ДЕНЬ", checkable=True)
+        self.search_btn = self._top_button("ПОИСК", checkable=True)
+        self.settings_btn = self._top_button("НАСТРОЙКИ")
+        self.sync_btn = self._top_button("ПРОВЕРКА")
+        self.web_btn = self._top_button("ВЕБ")
+        self.exit_btn = self._top_button("ВЫХОД")
+        for btn in (self.csv_btn, self.global_btn, self.daily_btn, self.search_btn, self.settings_btn, self.sync_btn, self.web_btn, self.exit_btn):
+            top.addWidget(btn, 1)
+        root.addLayout(top)
+
+        self.stack = QStackedWidget()
+        self.global_view = GlobalPlanView()
+        daily_page = QWidget()
+        daily_layout = QVBoxLayout(daily_page)
+        daily_layout.setContentsMargins(0, 0, 0, 0)
+        daily_layout.setSpacing(4)
+        self.daily_view = DailyPlanView()
+        self.penalty_footer = PenaltyFooter()
+        daily_layout.addWidget(self.daily_view, 1)
+        daily_layout.addWidget(self.penalty_footer, 0)
+        self.search_view = DailyPlanView()
+        self.stack.addWidget(self.global_view)
+        self.stack.addWidget(daily_page)
+        self.stack.addWidget(self.search_view)
+        root.addWidget(self.stack, 1)
+
+        self.csv_btn.clicked.connect(self.import_csv)
+        self.global_btn.clicked.connect(self.show_global_view)
+        self.daily_btn.clicked.connect(self.show_daily_view)
+        self.search_btn.clicked.connect(self.show_search_view)
+        self.settings_btn.clicked.connect(self.open_settings)
+        self.sync_btn.clicked.connect(self.refresh_checks)
+        self.web_btn.clicked.connect(self.open_web_interface)
+        self.exit_btn.clicked.connect(self.close)
+        self.daily_view.task_toggled.connect(self.toggle_task)
+        self.search_view.task_search_requested.connect(self.search_task)
+        self.setStyleSheet(APP_STYLE)
+
+        self.scheduler = QTimer(self)
+        self.scheduler.setInterval(30_000)
+        self.scheduler.timeout.connect(self.check_schedule)
+        self.scheduler.start()
+        self.refresh()
+        self.show_daily_view(run_fill=False)
+        self.configure_web_server()
+        log_event("application started", db=str(DB_PATH))
+        if bool(self.db.get_settings().get("auto_fullscreen", True)):
+            QTimer.singleShot(100, self.showFullScreen)
+        QTimer.singleShot(900, self.ensure_initial_plans)
+
+    @staticmethod
+    def _top_button(text: str, checkable: bool = False) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setCheckable(checkable)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn.setMinimumWidth(0)
+        return btn
+
+    def _apply_layout_settings(self, settings: dict[str, Any]) -> None:
+        height = max(44, int(settings.get("top_button_height", 72)))
+        for btn in (self.csv_btn, self.global_btn, self.daily_btn, self.search_btn, self.settings_btn, self.sync_btn, self.web_btn, self.exit_btn):
+            btn.setFixedHeight(height)
+            btn.setFont(QFont("Sans Serif", max(11, min(20, int(height * 0.22))), QFont.Weight.DemiBold))
+        self.penalty_footer.setFixedHeight(max(30, int(settings.get("penalty_item_height", 58))))
+
+    def refresh(self) -> None:
+        settings = self.db.get_settings()
+        all_tasks = self.db.global_tasks()
+        visible_tasks, focus_id = self._global_window(all_tasks, float(settings.get("covered_threshold", 90)))
+        self.global_view.set_content(
+            visible_tasks, self.db.global_progress(), int(settings.get("task_font_size", 20)),
+            int(settings.get("global_item_height", 35)), focus_id,
+        )
+        daily = self.db.daily_plan(date.today().isoformat()) or {"tasks": []}
+        self.daily_view.set_tasks(
+            daily.get("tasks", []), int(settings.get("task_font_size", 20)),
+            int(settings.get("daily_item_height", 35)),
+        )
+        self.search_view.set_tasks(
+            daily.get("tasks", []), int(settings.get("task_font_size", 20)),
+            int(settings.get("daily_item_height", 35)), search_mode=True,
+        )
+        penalties = self.db.penalty_tasks(include_ready=False)
+        self.penalty_footer.set_penalty(penalties[0] if penalties else None, int(settings.get("task_font_size", 20)))
+        self._apply_layout_settings(settings)
+
+    @staticmethod
+    def _global_window(tasks: list[dict[str, Any]], threshold: float) -> tuple[list[dict[str, Any]], str | None]:
+        if not tasks:
+            return [], None
+        first_incomplete = next((i for i, t in enumerate(tasks) if float(t.get("coverage_pct", 0)) < threshold), None)
+        if first_incomplete is None:
+            start = max(0, len(tasks) - 41)
+            focus_id = str(tasks[-1]["id"])
+            return tasks[start:], focus_id
+        start = max(0, first_incomplete - 10)
+        focus_id = str(tasks[first_incomplete]["id"])
+        return tasks[start:min(len(tasks), first_incomplete + 31)], focus_id
+
+    def _select_screen(self, index: int) -> None:
+        self.stack.setCurrentIndex(index)
+        self.global_btn.setChecked(index == 0)
+        self.daily_btn.setChecked(index == 1)
+        self.search_btn.setChecked(index == 2)
+        self.refresh()
+
+    def show_global_view(self) -> None:
+        self._select_screen(0)
+        log_event("screen selected", screen="global")
+
+    def show_daily_view(self, checked: bool = False, run_fill: bool = True) -> None:
+        self._select_screen(1)
+        log_event("screen selected", screen="daily")
+        if run_fill:
+            self.ensure_day_filled()
+
+    def show_search_view(self, checked: bool = False) -> None:
+        self._select_screen(2)
+        log_event("screen selected", screen="search")
+        self.ensure_day_filled()
+
+    def search_task(self, text: str) -> None:
+        prefix = str(self.db.get_settings().get("search_prefix", ""))
+        from urllib.parse import quote_plus
+        query = quote_plus(prefix + str(text))
+        url = QUrl("https://www.google.com/search?q=" + query)
+        QDesktopServices.openUrl(url)
+        log_event("task searched", task=text, prefix=prefix)
+
+    def open_web_interface(self) -> None:
+        settings = self.db.get_settings()
+        port = int(settings.get("web_port", 8765))
+        QDesktopServices.openUrl(QUrl(f"http://127.0.0.1:{port}/"))
+        log_event("web interface opened locally", port=port)
+
+    def configure_web_server(self) -> None:
+        settings = self.db.get_settings()
+        enabled = bool(settings.get("web_enabled", True))
+        port = int(settings.get("web_port", 8765))
+        if self.web_server:
+            try:
+                self.web_server.shutdown()
+                self.web_server.server_close()
+            except Exception as exc:
+                log_event("web server stop failed", error=str(exc))
+            self.web_server = None
+        if not enabled:
+            self.web_btn.setEnabled(False)
+            self.web_btn.setToolTip("Веб-интерфейс отключён в настройках")
+            log_event("web server disabled")
+            return
+        try:
+            self.web_server = create_server(self.db, self.planner, port, self.operation_lock)
+            from threading import Thread
+            self.web_thread = Thread(target=self.web_server.serve_forever, name="touch-planner-web", daemon=True)
+            self.web_thread.start()
+            address = local_lan_ip()
+            self.web_btn.setEnabled(True)
+            self.web_btn.setToolTip(f"Локально: http://127.0.0.1:{port} | В сети: http://{address}:{port}")
+            log_event("web server started", host="0.0.0.0", port=port, lan_url=f"http://{address}:{port}")
+        except OSError as exc:
+            self.web_server = None
+            self.web_btn.setEnabled(False)
+            self.web_btn.setToolTip(f"Не удалось запустить веб-сервер: {exc}")
+            log_event("web server start failed", port=port, error=str(exc))
+
+    def ensure_day_filled(self) -> None:
+        if self._running_jobs or not self.db.global_tasks():
+            return
+        today = date.today()
+        current = self.db.daily_plan(today.isoformat())
+        minimum = int(self.db.get_settings().get("daily_min_tasks", 24))
+        if current and len(current.get("tasks", [])) >= minimum:
+            return
+        self._start_job("Заполнение дневного списка…", lambda: self.planner.generate_daily(today, force=False))
+
+    def _start_job(self, label: str, func: Callable[[], Any], refresh: bool = True) -> None:
+        if self._running_jobs or not self.operation_lock.acquire(blocking=False):
+            return
+        self._running_jobs = True
+        log_event("background job started", label=label)
+        worker = JobWorker(func)
+        self.worker = worker
+        worker.succeeded.connect(lambda result: self._job_done(label, result, refresh))
+        worker.failed.connect(self._job_failed)
+        worker.start()
+
+    def _job_done(self, label: str, result: Any, refresh: bool) -> None:
+        self._running_jobs = False
+        if self.operation_lock.locked():
+            self.operation_lock.release()
+        log_event("background job completed", label=label)
+        if refresh:
+            self.refresh()
+        if isinstance(result, dict) and result.get("ai_error"):
+            self.daily_btn.setToolTip("AI недоступен/частично ответил; использован резервный режим: " + str(result["ai_error"]))
+        else:
+            self.daily_btn.setToolTip(label)
+
+    def _job_failed(self, error: str) -> None:
+        self._running_jobs = False
+        if self.operation_lock.locked():
+            self.operation_lock.release()
+        log_event("background job failed", error=error)
+        QMessageBox.warning(self, "Ошибка", error)
+
+    def ensure_initial_plans(self) -> None:
+        if self._running_jobs or not self.db.global_tasks():
+            return
+        today = date.today()
+        monday = week_start_for(today)
+        need_week = self.db.weekly_plan(monday.isoformat()) is None
+        existing_day = self.db.daily_plan(today.isoformat())
+        minimum = int(self.db.get_settings().get("daily_min_tasks", 24))
+        need_day = existing_day is None or len(existing_day.get("tasks", [])) < minimum
+        if not (need_week or need_day):
+            return
+
+        def run() -> dict[str, Any]:
+            weekly = self.planner.generate_weekly(monday, force=False) if need_week else None
+            daily = self.planner.generate_daily(today, force=False) if need_day else existing_day
+            return {"weekly": weekly, "daily": daily,
+                    "ai_error": (daily or {}).get("ai_error") or (weekly or {}).get("ai_error")}
+        self._start_job("Подготовка планов…", run)
+
+    def import_csv(self) -> None:
+        if self._running_jobs:
+            QMessageBox.information(self, "Планировщик", "Дождитесь завершения текущей фоновой операции.")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт глобального плана", "", "CSV (*.csv);;Все файлы (*)")
+        if not path:
+            return
+        try:
+            tasks = read_tasks_csv(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "CSV", f"Не удалось прочитать файл:\n{exc}")
+            return
+        if not tasks:
+            QMessageBox.information(self, "CSV", "В файле не найдены строки задач.")
+            return
+        choice = QMessageBox(self)
+        choice.setWindowTitle("Импорт CSV")
+        choice.setText(f"Найдено задач: {len(tasks)}. Как добавить их в глобальный план?")
+        replace_btn = choice.addButton("ЗАМЕНИТЬ", QMessageBox.ButtonRole.DestructiveRole)
+        append_btn = choice.addButton("ДОБАВИТЬ", QMessageBox.ButtonRole.AcceptRole)
+        choice.addButton("ОТМЕНА", QMessageBox.ButtonRole.RejectRole)
+        choice.setStyleSheet(DIALOG_STYLE)
+        choice.exec()
+        clicked = choice.clickedButton()
+        if clicked not in (replace_btn, append_btn):
+            return
+        added = self.db.import_global_tasks(tasks, replace=(clicked == replace_btn))
+        log_event("CSV imported", path=path, rows=len(tasks), added=added, replace=(clicked == replace_btn))
+        self.show_global_view()
+        QMessageBox.information(self, "Импорт завершён", f"Добавлено задач: {added}")
+        self.ensure_initial_plans()
+
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(self.db.get_settings(), self)
+        dlg.showFullScreen()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            values = dlg.values()
+            self.db.set_settings(values)
+            self.configure_web_server()
+            self.refresh()
+            log_event("settings saved", keys=sorted(values))
+
+    def refresh_checks(self) -> None:
+        def run() -> dict[str, Any]:
+            self.db.refresh_child_coverage()
+            coverage = self.planner.refresh_global_coverage()
+            penalties = self.planner.refresh_penalties()
+            return {"coverage": coverage, "penalties": penalties,
+                    "ai_error": coverage.get("ai_error") or penalties.get("ai_error")}
+        self._start_job("Проверка покрытия…", run)
+
+    def toggle_task(self, task_id: int) -> None:
+        changed = self.db.toggle_daily_task(task_id)
+        log_event("daily task toggled", task_id=task_id, completed=changed)
+        self.refresh()
+
+    def check_schedule(self) -> None:
+        if self._running_jobs:
+            return
+        settings = self.db.get_settings()
+        now = datetime.now()
+        today = now.date()
+        today_key = today.isoformat()
+        monday = week_start_for(today)
+        current_hm = now.strftime("%H:%M")
+        jobs: list[Callable[[], Any]] = []
+        if today.weekday() == int(settings.get("weekly_day", 6)) and current_hm >= str(settings.get("weekly_time", "21:00")):
+            if settings.get("last_weekly_run") != monday.isoformat() and self.db.global_tasks():
+                def weekly_job():
+                    result = self.planner.generate_weekly(monday, force=False)
+                    self.db.set_settings({"last_weekly_run": monday.isoformat()})
+                    return result
+                jobs.append(weekly_job)
+        if current_hm >= str(settings.get("daily_time", "00:10")):
+            if settings.get("last_daily_run") != today_key and self.db.global_tasks():
+                def daily_job():
+                    result = self.planner.generate_daily(today, force=False)
+                    self.db.set_settings({"last_daily_run": today_key})
+                    return result
+                jobs.append(daily_job)
+        if current_hm >= str(settings.get("penalty_time", "23:30")):
+            if settings.get("last_penalty_run") != today_key:
+                def penalty_job():
+                    self.db.refresh_child_coverage()
+                    coverage = self.planner.refresh_global_coverage()
+                    penalties = self.planner.refresh_penalties()
+                    self.db.set_settings({"last_penalty_run": today_key})
+                    return {"coverage": coverage, "penalties": penalties,
+                            "ai_error": coverage.get("ai_error") or penalties.get("ai_error")}
+                jobs.append(penalty_job)
+        if jobs:
+            log_event("scheduled jobs due", count=len(jobs))
+            def run_all():
+                result = None
+                for fn in jobs:
+                    result = fn()
+                return result
+            self._start_job("Фоновая обработка…", run_all)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if self.web_server:
+            try:
+                self.web_server.shutdown()
+                self.web_server.server_close()
+                log_event("web server stopped")
+            except Exception as exc:
+                log_event("web server stop failed", error=str(exc))
+        log_event("application closed")
+        super().closeEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_F11:
+            self.showNormal() if self.isFullScreen() else self.showFullScreen()
+            return
+        if event.key() == Qt.Key.Key_Escape:
+            return
+        if event.key() == Qt.Key.Key_Q and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.close()
+            return
+        super().keyPressEvent(event)
+
+
+def read_tasks_csv(path: str) -> list[str]:
+    raw = Path(path).read_bytes()
+    text = None
+    for encoding in ("utf-8-sig", "cp1251", "utf-8", "latin-1"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("Неизвестная кодировка")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t|")
+    except csv.Error:
+        dialect = csv.excel
+    rows = [r for r in csv.reader(text.splitlines(), dialect) if any(str(c).strip() for c in r)]
+    if not rows:
+        return []
+    headers = [str(x).strip().casefold() for x in rows[0]]
+    aliases = {"task", "tasks", "topic", "topics", "title", "text", "задача", "задачи", "тема", "темы", "название"}
+    col = next((i for i, h in enumerate(headers) if h in aliases), 0)
+    start = 1 if any(h in aliases for h in headers) else 0
+    result, seen = [], set()
+    for row in rows[start:]:
+        if col >= len(row):
+            continue
+        value = str(row[col]).strip().strip("\ufeff")
+        if value and value.casefold() not in seen:
+            result.append(value)
+            seen.add(value.casefold())
+    return result
+
+
+def coverage_color(percent: float) -> str:
+    start, end = QColor("#806e5d"), QColor("#6e8976")
+    t = max(0.0, min(1.0, percent / 100.0))
+    c = QColor(
+        int(start.red() + (end.red() - start.red()) * t),
+        int(start.green() + (end.green() - start.green()) * t),
+        int(start.blue() + (end.blue() - start.blue()) * t),
+    )
+    return c.name()
+
+
+APP_STYLE = """
+QMainWindow, QWidget { background:#202825; color:#e5ebe6; font-family:'Segoe UI', sans-serif; }
+QProgressBar { background:#3b4740; border:0px; border-radius:2px; }
+QProgressBar::chunk { background:#8ca58f; border-radius:2px; }
+QScrollArea { background:transparent; border:0px; }
+QScrollBar:vertical { background:#26302b; width:12px; margin:0; }
+QScrollBar::handle:vertical { background:#68796e; min-height:28px; border-radius:5px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QPushButton { background:#3a4540; color:#e7ece8; border:1px solid #56635b; border-radius:8px; padding:5px 8px; }
+QPushButton:checked { background:#607866; border:2px solid #a0b7a3; color:#ffffff; }
+QPushButton:pressed { background:#536257; }
+QPushButton:disabled { color:#748078; background:#303a35; }
+QLabel#tinyMeta { color:#9ba99f; font-size:11px; }
+QLabel#emptyHint { color:#a0ada4; font-size:16px; padding:18px; }
+QFrame#penaltyFooter { background:#57483d; border:1px solid #806c59; border-radius:8px; }
+QLabel#penaltyText { color:#fff1e2; padding:2px 6px; }
+QLabel#penaltyAmount { color:#ffd7b6; padding:2px 8px; }
+"""
+
+DIALOG_STYLE = """
+QDialog, QWidget { background:#252e29; color:#e5ebe6; font-family:'Segoe UI', sans-serif; font-size:16px; }
+QTabWidget::pane { border:1px solid #4a5750; border-radius:6px; }
+QTabBar::tab { background:#303b35; color:#bdc8c0; padding:16px 22px; min-height:42px; border-top-left-radius:5px; border-top-right-radius:5px; }
+QTabBar::tab:selected { background:#526557; color:#fff; }
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QTimeEdit { background:#1d2521; color:#eef3ef; border:1px solid #526158; border-radius:7px; padding:10px 12px; min-height:50px; font-size:18px; }
+QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button { width:46px; height:24px; }
+QCheckBox { spacing:12px; min-height:48px; font-size:17px; }
+QPushButton { background:#566e5c; color:white; border:1px solid #708878; border-radius:8px; padding:12px 20px; min-height:44px; font-size:18px; font-weight:700; }
+QPushButton:pressed { background:#718a76; }
+QLabel { color:#e5ebe6; }
+QLabel#settingsNote { color:#aebbb2; font-size:14px; padding:8px; }
+"""
+
+
+def run_app() -> None:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Touch Planner")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())

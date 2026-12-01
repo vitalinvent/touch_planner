@@ -1,0 +1,160 @@
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+
+from database import Database
+from planner import Planner, week_start_for
+
+
+class FakeAI:
+    def chat_json(self, system_prompt, user_prompt):
+        if 'Ты составляешь реалистичный учебный план' in system_prompt:
+            tasks = __import__('json').loads(user_prompt.split('Глобальные темы по порядку:\n', 1)[1])
+            return {"items": [
+                {"global_id": task["id"], "text": f"Подтема: {task['topic']}", "day_slot": index % 7, "estimated_hours": 0.5}
+                for index, task in enumerate(tasks[:3])
+            ]}
+        if 'Ты разбиваешь недельные подтемы' in system_prompt:
+            import re
+            ids = [int(x) for x in re.findall(r'"weekly_task_id":\s*(\d+)', user_prompt)]
+            return {"tasks": [
+                {"weekly_task_id": task_id, "text": f"Практика по теме {task_id}", "estimated_hours": 0.5}
+                for task_id in ids
+            ]}
+        if 'Ты декомпозируешь ОДНУ глобальную учебную задачу' in system_prompt:
+            import re
+            match = re.search(r'Глобальная задача: (.+)', user_prompt)
+            topic = match.group(1).strip() if match else 'учебная тема'
+            return {"tasks": [
+                {"text": f"Прочитать и разобрать ключевые понятия: {topic}", "estimated_hours": 0.1},
+                {"text": f"Выполнить маленький практический пример: {topic}", "estimated_hours": 0.1},
+            ]}
+        if 'Ты оцениваешь покрытие учебного плана' in system_prompt:
+            import re
+            ids = re.findall(r'"global_id":\s*"([^"]+)"', user_prompt)
+            return {"coverage": [{"global_id": task_id, "coverage_pct": 95} for task_id in ids]}
+        if 'Ты выполняешь смысловое сопоставление' in system_prompt:
+            return {"repeated_ids": [], "ready": []}
+        return {}
+
+
+class PlannerCoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.temp.name) / "test.sqlite3")
+        self.db.set_settings({"hours_per_day": 2.0, "days_per_week": 7})
+        self.db.import_global_tasks(["Python threading", "Python multiprocessing", "Asyncio basics"], replace=True)
+        self.planner = Planner(self.db)
+        self.planner._client = lambda: FakeAI()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_week_and_day_generation(self):
+        today = date(2026, 11, 30)  # Monday
+        weekly = self.planner.generate_weekly(week_start_for(today))
+        self.assertGreaterEqual(len(weekly["tasks"]), 1)
+        daily = self.planner.generate_daily(today)
+        self.assertGreaterEqual(len(daily["tasks"]), 1)
+        self.assertFalse(daily["tasks"][0]["completed"])
+
+    def test_task_can_be_toggled_both_ways(self):
+        today = date(2026, 11, 30)
+        self.planner.generate_weekly(week_start_for(today))
+        daily = self.planner.generate_daily(today)
+        task_id = daily["tasks"][0]["id"]
+        self.assertTrue(self.db.toggle_daily_task(task_id))
+        self.assertFalse(self.db.toggle_daily_task(task_id))
+        fresh = self.db.daily_plan(today.isoformat())
+        self.assertFalse(fresh["tasks"][0]["completed"])
+
+    def test_unfinished_task_is_carried_to_next_day(self):
+        first_day = date(2026, 11, 30)
+        next_day = first_day + timedelta(days=1)
+        self.planner.generate_weekly(week_start_for(first_day))
+        first = self.planner.generate_daily(first_day)
+        self.assertTrue(first["tasks"])
+        original_text = first["tasks"][0]["text"]
+        second = self.planner.generate_daily(next_day)
+        carried = [x for x in second["tasks"] if x["text"] == original_text]
+        self.assertTrue(carried)
+        self.assertEqual(carried[0]["source_daily_id"], first["tasks"][0]["id"])
+
+    def test_carried_child_completion_updates_global_child_ids(self):
+        first_day = date(2026, 11, 30)
+        next_day = first_day + timedelta(days=1)
+        self.planner.generate_weekly(week_start_for(first_day))
+        first = self.planner.generate_daily(first_day)
+        original = first["tasks"][0]
+        second = self.planner.generate_daily(next_day)
+        carried = next(x for x in second["tasks"] if x["text"] == original["text"])
+        self.db.toggle_daily_task(carried["id"])
+        parent = next(x for x in self.db.global_tasks() if x["id"] == original["global_task_id"])
+        all_ids = parent["child_task_ids"].split(",")
+        done_ids = parent["completed_child_task_ids"].split(",")
+        self.assertIn(str(carried["id"]), all_ids)
+        self.assertNotIn(str(original["id"]), all_ids)
+        self.assertIn(str(carried["id"]), done_ids)
+        self.assertGreater(parent["coverage_pct"], 0)
+        self.db.toggle_daily_task(carried["id"])
+        parent_after_undo = next(x for x in self.db.global_tasks() if x["id"] == original["global_task_id"])
+        self.assertNotIn(str(carried["id"]), parent_after_undo["completed_child_task_ids"].split(","))
+
+    def test_existing_empty_day_is_filled(self):
+        today = date(2026, 11, 30)
+        self.db.ensure_daily_plan_row(today.isoformat())
+        daily = self.planner.generate_daily(today)
+        self.assertGreaterEqual(len(daily["tasks"]), 1)
+        self.assertTrue(all(x["global_task_id"] for x in daily["tasks"]))
+
+    def test_daily_minimum_and_parent_links(self):
+        today = date(2026, 11, 30)
+        self.db.set_settings({"daily_min_tasks": 6, "daily_steps_per_global": 2})
+        daily = self.planner.generate_daily(today)
+        self.assertEqual(len(daily["tasks"]), 6)
+        for task in daily["tasks"]:
+            parent = next(x for x in self.db.global_tasks() if x["id"] == task["global_task_id"])
+            self.assertIn(str(task["id"]), parent["child_task_ids"].split(","))
+
+    def test_penalty_count_is_incremented_once_for_previous_day(self):
+        today = date.today().isoformat()
+        self.db.ensure_daily_plan_row(today)
+        self.db.append_daily_tasks(today, [{"text": "Повторить asyncio", "global_task_id": None, "estimated_hours": 0.1}])
+        self.planner.refresh_penalties()
+        first = self.db.penalty_tasks(include_ready=True)
+        self.assertEqual(first[0]["not_completed_count"], 1)
+        self.planner.refresh_penalties()
+        second = self.db.penalty_tasks(include_ready=True)
+        self.assertEqual(second[0]["not_completed_count"], 1)
+
+    def test_weekly_hour_limits_are_respected(self):
+        today = date(2026, 11, 30)
+        self.db.set_settings({"hours_per_day": 1.0, "days_per_week": 3})
+        weekly = self.planner.generate_weekly(week_start_for(today))
+        loads = {}
+        for item in weekly["tasks"]:
+            loads[item["day_slot"]] = loads.get(item["day_slot"], 0.0) + item["estimated_hours"]
+        self.assertTrue(all(value <= 1.001 for value in loads.values()))
+
+    def test_penalty_source_keeps_old_unfinished_rows(self):
+        first_day = date(2026, 11, 30)
+        next_day = first_day + timedelta(days=1)
+        self.planner.generate_weekly(week_start_for(first_day))
+        first = self.planner.generate_daily(first_day)
+        self.planner.generate_daily(next_day)
+        history = self.db.historical_uncompleted_daily_tasks((next_day + timedelta(days=1)).isoformat())
+        self.assertTrue(any(x["id"] == first["tasks"][0]["id"] for x in history))
+
+    def test_completed_material_can_update_global_coverage(self):
+        today = date(2026, 11, 30)
+        self.planner.generate_weekly(week_start_for(today))
+        daily = self.planner.generate_daily(today)
+        self.db.toggle_daily_task(daily["tasks"][0]["id"])
+        result = self.planner.refresh_global_coverage()
+        # Decomposed topics use their explicit child-ID completion ratio.
+        self.assertGreater(self.db.global_progress(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

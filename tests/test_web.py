@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from datetime import date
+from http.client import HTTPConnection
+from pathlib import Path
+
+from database import Database
+from planner import Planner
+from web_server import _global_window, build_state, create_server, parse_csv_text
+
+
+class WebPlannerTests(unittest.TestCase):
+    def test_global_window_shows_ten_before_and_thirty_after_first_incomplete(self):
+        tasks = [
+            {"id": str(i), "text": f"task {i}", "coverage_pct": 100.0 if i < 15 else 0.0}
+            for i in range(60)
+        ]
+        visible, focus = _global_window(tasks, 90)
+        self.assertEqual(len(visible), 41)
+        self.assertEqual(visible[0]["id"], "5")
+        self.assertEqual(focus, "15")
+        self.assertEqual(visible[-1]["id"], "45")
+
+    def test_global_window_near_beginning_has_at_most_thirty_following(self):
+        tasks = [{"id": str(i), "coverage_pct": 100.0 if i < 5 else 0.0} for i in range(60)]
+        visible, focus = _global_window(tasks, 90)
+        self.assertEqual(visible[0]["id"], "0")
+        self.assertEqual(visible[-1]["id"], "35")
+        self.assertEqual(focus, "5")
+
+    def test_global_window_when_all_complete_shows_last_slice(self):
+        tasks = [{"id": str(i), "coverage_pct": 100.0} for i in range(60)]
+        visible, focus = _global_window(tasks, 90)
+        self.assertEqual(len(visible), 41)
+        self.assertEqual(visible[0]["id"], "19")
+        self.assertEqual(focus, "59")
+
+    def test_csv_parser_handles_header_semicolon_and_duplicates(self):
+        tasks = parse_csv_text("\ufeffЗадача;Комментарий\nPython;one\nLinux;two\nPython;duplicate\n")
+        self.assertEqual(tasks, ["Python", "Linux"])
+
+    def test_http_state_and_toggle_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "test.sqlite3")
+            db.import_global_tasks(["Основы Python"])
+            today = date.today().isoformat()
+            db.ensure_daily_plan_row(today)
+            db.append_daily_tasks(today, [{"global_task_id": db.global_tasks()[0]["id"], "text": "Прочитать раздел"}])
+            task_id = db.daily_plan(today)["tasks"][0]["id"]
+            server = create_server(db, Planner(db), 0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                conn.request("GET", "/api/state")
+                response = conn.getresponse()
+                state = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(response.status, 200)
+                self.assertEqual(state["daily_tasks"][0]["text"], "Прочитать раздел")
+                self.assertNotIn("api_key", state["settings"])
+                conn.request("POST", "/api/toggle", json.dumps({"task_id": task_id}), {"Content-Type": "application/json"})
+                toggle = conn.getresponse()
+                result = json.loads(toggle.read().decode("utf-8"))
+                self.assertEqual(toggle.status, 200)
+                self.assertTrue(result["ok"])
+                self.assertTrue(db.daily_plan(today)["tasks"][0]["completed"])
+                conn.request("POST", "/api/settings", json.dumps({"search_prefix": "разбери ", "web_port": 8765}), {"Content-Type": "application/json"})
+                settings_response = conn.getresponse()
+                settings_result = json.loads(settings_response.read().decode("utf-8"))
+                self.assertEqual(settings_response.status, 200)
+                self.assertTrue(settings_result["ok"])
+                self.assertEqual(db.get_settings()["search_prefix"], "разбери ")
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

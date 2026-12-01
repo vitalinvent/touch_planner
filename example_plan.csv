@@ -1,0 +1,15 @@
+task
+Python: основы синтаксиса и типов данных
+Python: функции, модули и управление зависимостями
+Linux: процессы, сигналы и файловые дескрипторы
+Python: threading и multiprocessing
+Python: asyncio и конкурентное программирование
+HTTP, REST, JSON и сетевые протоколы
+Go: горутины, каналы и контекст
+Docker: образы, контейнеры, сети и volumes
+Kubernetes: Pods, Deployments, Services и ConfigMaps
+GPU: основы CUDA, память и параллельные вычисления
+Inference serving: batching, очереди, latency и throughput
+RAG: embeddings, vector search и retrieval pipeline
+Observability: метрики, логи, трассировка и алерты
+Security: Linux hardening, secrets и container security
