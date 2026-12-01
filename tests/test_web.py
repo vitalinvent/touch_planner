@@ -57,12 +57,21 @@ class WebPlannerTests(unittest.TestCase):
             try:
                 conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
                 conn.request("GET", "/api/state")
+                unauthorized = conn.getresponse()
+                self.assertEqual(unauthorized.status, 401)
+                unauthorized.read()
+                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "planner123"}), {"Content-Type": "application/json"})
+                login = conn.getresponse()
+                self.assertEqual(login.status, 200)
+                login.read()
+                cookie = login.getheader("Set-Cookie").split(";", 1)[0]
+                conn.request("GET", "/api/state", headers={"Cookie": cookie})
                 response = conn.getresponse()
                 state = json.loads(response.read().decode("utf-8"))
                 self.assertEqual(response.status, 200)
                 self.assertEqual(state["daily_tasks"][0]["text"], "Прочитать раздел")
                 self.assertNotIn("api_key", state["settings"])
-                conn.request("POST", "/api/toggle", json.dumps({"task_id": task_id}), {"Content-Type": "application/json"})
+                conn.request("POST", "/api/toggle", json.dumps({"task_id": task_id}), {"Content-Type": "application/json", "Cookie": cookie})
                 toggle = conn.getresponse()
                 result = json.loads(toggle.read().decode("utf-8"))
                 self.assertEqual(toggle.status, 200)
@@ -71,7 +80,7 @@ class WebPlannerTests(unittest.TestCase):
                 conn.request("POST", "/api/settings", json.dumps({
                     "search_prefix": "разбери ", "web_port": 8765,
                     "task_search_enabled": False, "ai_task_check_enabled": False,
-                }), {"Content-Type": "application/json"})
+                }), {"Content-Type": "application/json", "Cookie": cookie})
                 settings_response = conn.getresponse()
                 settings_result = json.loads(settings_response.read().decode("utf-8"))
                 self.assertEqual(settings_response.status, 200)
@@ -79,6 +88,10 @@ class WebPlannerTests(unittest.TestCase):
                 self.assertEqual(db.get_settings()["search_prefix"], "разбери ")
                 self.assertFalse(db.get_settings()["task_search_enabled"])
                 self.assertFalse(db.get_settings()["ai_task_check_enabled"])
+                conn.request("POST", "/api/import", "{}", {"Content-Type": "application/json", "Cookie": cookie})
+                removed_upload = conn.getresponse()
+                self.assertEqual(removed_upload.status, 404)
+                removed_upload.read()
                 conn.close()
             finally:
                 server.shutdown()
