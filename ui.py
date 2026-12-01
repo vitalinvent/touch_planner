@@ -8,10 +8,10 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRect, QTime
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QTime, QObject, QEvent
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QPalette, QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QMenu, QScroller,
     QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPushButton, QProgressBar, QScrollArea, QSizePolicy,
     QSpinBox, QStackedWidget, QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
@@ -73,6 +73,10 @@ class SettingsDialog(QDialog):
         self.daily_item_height = self._spin(settings, "daily_item_height", 25, 180, 35)
         self.penalty_height = self._spin(settings, "penalty_item_height", 30, 180, 58)
         self.search_prefix = QLineEdit(str(settings.get("search_prefix", "")))
+        self.search_enabled = QCheckBox("Включить кнопку поиска задач Google")
+        self.search_enabled.setChecked(bool(settings.get("task_search_enabled", True)))
+        self.ai_task_check = QCheckBox("Разрешить нейросети проверять покрытие и штрафные задачи")
+        self.ai_task_check.setChecked(bool(settings.get("ai_task_check_enabled", True)))
         fields = [
             ("Часов на день", self.hours),
             ("Дней планирования в неделю", self.days),
@@ -89,6 +93,8 @@ class SettingsDialog(QDialog):
         ]
         for label, control in fields:
             form.addRow(label, control)
+        form.addRow("Поиск", self.search_enabled)
+        form.addRow("AI-проверка задач", self.ai_task_check)
         note = QLabel(
             "Списки занимают всю доступную площадь. Высота строки задаётся как минимум: "
             "длинный текст может занять несколько строк. Дневной список дозаполняется "
@@ -219,6 +225,8 @@ class SettingsDialog(QDialog):
             "daily_steps_per_global": self.steps.value(), "top_button_height": self.top_height.value(),
             "global_item_height": self.global_item_height.value(), "daily_item_height": self.daily_item_height.value(),
             "penalty_item_height": self.penalty_height.value(), "search_prefix": self.search_prefix.text(),
+            "task_search_enabled": self.search_enabled.isChecked(),
+            "ai_task_check_enabled": self.ai_task_check.isChecked(),
             "web_enabled": self.web_enabled.isChecked(), "web_port": self.web_port.value(),
             "provider": self.provider.currentData(),
             "base_url": self.base_url.text().strip(), "model": self.model.text().strip(),
@@ -231,8 +239,159 @@ class SettingsDialog(QDialog):
         }
 
 
+class TouchScrollArea(QScrollArea):
+    """Scroll area tuned for finger dragging on touchscreen Qt desktop builds."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        # QScroller supports native touch input. Use one gesture per target;
+        # synthesized mouse drags are handled by DragScrollFilter below.
+        gesture_type = getattr(QScroller, "ScrollerGestureType", None)
+        touch_gesture = getattr(gesture_type, "TouchGesture", None) if gesture_type else getattr(QScroller, "TouchGesture", None)
+        if touch_gesture is not None:
+            try:
+                QScroller.grabGesture(self.viewport(), touch_gesture)
+            except (TypeError, RuntimeError):
+                pass
+
+
+class DragScrollFilter(QObject):
+    """Fallback for touch drivers that deliver native touch or synthesized mouse events."""
+
+    def __init__(self, scroll_area: QScrollArea):
+        super().__init__(scroll_area)
+        self.scroll_area = scroll_area
+        self.start_y: int | None = None
+        self.current_y: int | None = None
+        self.start_value = 0
+        self.dragged = False
+        self.start_distance = 12
+        self.touch_target: QWidget | None = None
+
+    @staticmethod
+    def _global_y(event: Any) -> int:
+        if hasattr(event, "globalPosition"):
+            return int(event.globalPosition().y())
+        return int(event.globalPos().y())
+
+    @staticmethod
+    def _touch_global_y(event: Any) -> int | None:
+        try:
+            points = event.points()
+            return int(points[0].globalPosition().y()) if points else None
+        except (AttributeError, IndexError, TypeError):
+            return None
+
+    def _reset_touch(self) -> None:
+        self.start_y = None
+        self.current_y = None
+        self.start_value = self.scroll_area.verticalScrollBar().value()
+        self.dragged = False
+        self.touch_target = None
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt override
+        event_type = event.type()
+        if event_type == QEvent.Type.TouchBegin:
+            y = self._touch_global_y(event)
+            if y is not None:
+                self.start_y = self.current_y = y
+                self.start_value = self.scroll_area.verticalScrollBar().value()
+                self.dragged = False
+                self.touch_target = watched if isinstance(watched, QWidget) else None
+                return True
+
+        if event_type == QEvent.Type.TouchUpdate and self.start_y is not None:
+            y = self._touch_global_y(event)
+            if y is not None:
+                self.current_y = y
+                delta = y - self.start_y
+                if abs(delta) >= self.start_distance:
+                    self.dragged = True
+                if self.dragged:
+                    if self.touch_target is not None and hasattr(self.touch_target, "setDown"):
+                        self.touch_target.setDown(False)
+                    self.scroll_area.verticalScrollBar().setValue(self.start_value - delta)
+            return True
+
+        if event_type in (QEvent.Type.TouchEnd, QEvent.Type.TouchCancel) and self.start_y is not None:
+            was_dragged = self.dragged
+            target = self.touch_target
+            if event_type == QEvent.Type.TouchEnd and not was_dragged and target is not None:
+                # QPushButton does not turn accepted native touch events into clicks.
+                # Reproduce a tap explicitly; a swipe never toggles the task.
+                if hasattr(target, "click"):
+                    target.click()
+            if was_dragged and target is not None and hasattr(target, "setDown"):
+                target.setDown(False)
+            self._reset_touch()
+            return True
+
+        if event_type == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self.start_y = self._global_y(event)
+            self.current_y = self.start_y
+            self.start_value = self.scroll_area.verticalScrollBar().value()
+            self.dragged = False
+            return False
+
+        if event_type == QEvent.Type.MouseMove and self.start_y is not None:
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                y = self._global_y(event)
+                delta = y - self.start_y
+                if self.dragged or abs(delta) >= self.start_distance:
+                    self.dragged = True
+                    if hasattr(watched, "setDown"):
+                        watched.setDown(False)
+                    self.scroll_area.verticalScrollBar().setValue(self.start_value - delta)
+                    return True
+            return False
+
+        if event_type == QEvent.Type.MouseButtonRelease and self.start_y is not None:
+            was_dragged = self.dragged
+            if was_dragged and hasattr(watched, "setDown"):
+                watched.setDown(False)
+            self.start_y = None
+            self.current_y = None
+            self.dragged = False
+            return was_dragged
+        return False
+
+
 class WrapButton(QPushButton):
-    """Button which paints a wrapped label, unlike the default one-line QPushButton."""
+    """Push button with real height-for-width support for multiline task text."""
+
+    def __init__(self, text: str, parent: QWidget | None = None):
+        super().__init__(text, parent)
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.base_item_height = 35
+        self.text_padding_x = 34
+        self.text_padding_y = 12
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt API
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt API
+        usable = max(30, int(width) - self.text_padding_x)
+        bounds = self.fontMetrics().boundingRect(
+            0, 0, usable, 10000, Qt.TextFlag.TextWordWrap, self.text()
+        )
+        return max(int(self.base_item_height), bounds.height() + self.text_padding_y)
+
+    def sizeHint(self):  # noqa: N802 - Qt API
+        hint = super().sizeHint()
+        hint.setHeight(self.heightForWidth(max(180, hint.width())))
+        return hint
+
+    def minimumSizeHint(self):  # noqa: N802 - Qt API
+        from PySide6.QtCore import QSize
+        return QSize(80, int(self.base_item_height))
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         painter = QStylePainter(self)
@@ -244,16 +403,6 @@ class WrapButton(QPushButton):
         painter.setFont(self.font())
         flags = int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap)
         painter.drawText(rect, flags, self.text())
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        super().resizeEvent(event)
-        if self.width() < 60:
-            return
-        text_rect = QRect(0, 0, max(40, self.width() - 30), 2000)
-        needed = self.fontMetrics().boundingRect(text_rect, Qt.TextFlag.TextWordWrap, self.text()).height() + 10
-        needed = max(int(getattr(self, "base_item_height", 35)), needed)
-        if needed != self.minimumHeight():
-            self.setMinimumHeight(needed)
 
 
 class GlobalPlanView(QFrame):
@@ -273,12 +422,15 @@ class GlobalPlanView(QFrame):
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(4)
         root.addWidget(self.bar)
-        self.scroll = QScrollArea()
+        self.scroll = TouchScrollArea()
+        self.drag_filter = DragScrollFilter(self.scroll)
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.container = QWidget()
+        self.container.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        self.container.installEventFilter(self.drag_filter)
         self.items_layout = QVBoxLayout(self.container)
         self.items_layout.setContentsMargins(2, 3, 2, 3)
         self.items_layout.setSpacing(4)
@@ -301,7 +453,9 @@ class GlobalPlanView(QFrame):
             label.setWordWrap(True)
             label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
             label.setMinimumHeight(max(25, int(item_height)))
-            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            label_policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            label_policy.setHeightForWidth(True)
+            label.setSizePolicy(label_policy)
             label.setFont(QFont("Sans Serif", max(9, int(font_size * 0.82))))
             pct = float(row.get("coverage_pct", 0))
             border = "2px solid #c0b49a" if focus_id and str(row.get("id")) == focus_id else "1px solid #45534a"
@@ -310,6 +464,8 @@ class GlobalPlanView(QFrame):
                 "border-radius:6px; padding:5px 9px;"
             )
             label.setToolTip(text)
+            label.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+            label.installEventFilter(self.drag_filter)
             self.items_layout.addWidget(label)
             if focus_id and str(row.get("id")) == focus_id:
                 focus_widget = label
@@ -351,12 +507,15 @@ class DailyPlanView(QFrame):
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(4)
         root.addWidget(self.bar)
-        self.scroll = QScrollArea()
+        self.scroll = TouchScrollArea()
+        self.drag_filter = DragScrollFilter(self.scroll)
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.container = QWidget()
+        self.container.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        self.container.installEventFilter(self.drag_filter)
         self.items_layout = QVBoxLayout(self.container)
         self.items_layout.setContentsMargins(2, 3, 2, 3)
         self.items_layout.setSpacing(4)
@@ -384,9 +543,10 @@ class DailyPlanView(QFrame):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.base_item_height = max(25, int(item_height))
             btn.setMinimumHeight(btn.base_item_height)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             btn.setFont(QFont("Sans Serif", max(9, int(font_size * 0.82)), QFont.Weight.Medium))
             btn.setToolTip(str(task["text"]))
+            btn.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+            btn.installEventFilter(self.drag_filter)
             if bool(task.get("completed")):
                 btn.setStyleSheet(
                     "QPushButton { background:#687f70; color:#f0f4ef; border:1px solid #829889; "
@@ -487,7 +647,11 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.search_view)
         root.addWidget(self.stack, 1)
 
-        self.csv_btn.clicked.connect(self.import_csv)
+        self.csv_btn.setText("ЗАГРУЗКА ▾")
+        self.csv_menu = QMenu(self.csv_btn)
+        self.csv_menu.addAction("Загрузить CSV: заменить / добавить", self.import_csv)
+        self.csv_menu.addAction("Загрузить обновлённый список: вставить подпункты", self.import_updated_csv)
+        self.csv_btn.setMenu(self.csv_menu)
         self.global_btn.clicked.connect(self.show_global_view)
         self.daily_btn.clicked.connect(self.show_daily_view)
         self.search_btn.clicked.connect(self.show_search_view)
@@ -526,6 +690,14 @@ class MainWindow(QMainWindow):
             btn.setFixedHeight(height)
             btn.setFont(QFont("Sans Serif", max(11, min(20, int(height * 0.22))), QFont.Weight.DemiBold))
         self.penalty_footer.setFixedHeight(max(30, int(settings.get("penalty_item_height", 58))))
+        search_enabled = bool(settings.get("task_search_enabled", True))
+        self.search_btn.setEnabled(search_enabled)
+        self.search_btn.setToolTip("Открыть Google по тексту задачи" if search_enabled else "Поиск отключён в настройках")
+        if not search_enabled and self.stack.currentIndex() == 2:
+            self.stack.setCurrentIndex(1)
+            self.global_btn.setChecked(False)
+            self.daily_btn.setChecked(True)
+            self.search_btn.setChecked(False)
 
     def refresh(self) -> None:
         settings = self.db.get_settings()
@@ -579,12 +751,17 @@ class MainWindow(QMainWindow):
             self.ensure_day_filled()
 
     def show_search_view(self, checked: bool = False) -> None:
+        if not bool(self.db.get_settings().get("task_search_enabled", True)):
+            return
         self._select_screen(2)
         log_event("screen selected", screen="search")
         self.ensure_day_filled()
 
     def search_task(self, text: str) -> None:
-        prefix = str(self.db.get_settings().get("search_prefix", ""))
+        settings = self.db.get_settings()
+        if not bool(settings.get("task_search_enabled", True)):
+            return
+        prefix = str(settings.get("search_prefix", ""))
         from urllib.parse import quote_plus
         query = quote_plus(prefix + str(text))
         url = QUrl("https://www.google.com/search?q=" + query)
@@ -717,6 +894,40 @@ class MainWindow(QMainWindow):
         log_event("CSV imported", path=path, rows=len(tasks), added=added, replace=(clicked == replace_btn))
         self.show_global_view()
         QMessageBox.information(self, "Импорт завершён", f"Добавлено задач: {added}")
+        self.ensure_initial_plans()
+
+    def import_updated_csv(self) -> None:
+        """Insert new details from an updated CSV after the matching root topic."""
+        if self._running_jobs:
+            QMessageBox.information(self, "Планировщик", "Дождитесь завершения текущей фоновой операции.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Загрузить обновлённый список задач", "", "CSV (*.csv);;Все файлы (*)"
+        )
+        if not path:
+            return
+        try:
+            tasks = read_tasks_csv(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "CSV", f"Не удалось прочитать файл:\n{exc}")
+            return
+        if not tasks:
+            QMessageBox.information(self, "CSV", "В файле не найдены строки задач.")
+            return
+        try:
+            result = self.db.merge_updated_global_tasks(tasks)
+        except Exception as exc:
+            log_event("updated CSV merge failed", path=path, error=str(exc))
+            QMessageBox.warning(self, "Обновление списка", f"Ошибка вставки обновлений:\n{exc}")
+            return
+        log_event("updated CSV merged", path=path, rows=len(tasks), **result)
+        self.show_global_view()
+        QMessageBox.information(
+            self, "Обновление завершено",
+            f"Добавлено новых подпунктов/задач: {result['added']}\n"
+            f"Совпадений пропущено: {result['duplicates']}\n"
+            f"Найдено строк-якорей: {result['matched_anchors']}"
+        )
         self.ensure_initial_plans()
 
     def open_settings(self) -> None:
@@ -858,9 +1069,12 @@ QMainWindow, QWidget { background:#202825; color:#e5ebe6; font-family:'Segoe UI'
 QProgressBar { background:#3b4740; border:0px; border-radius:2px; }
 QProgressBar::chunk { background:#8ca58f; border-radius:2px; }
 QScrollArea { background:transparent; border:0px; }
-QScrollBar:vertical { background:#26302b; width:12px; margin:0; }
-QScrollBar::handle:vertical { background:#68796e; min-height:28px; border-radius:5px; }
+QScrollBar:vertical { background:#26302b; width:48px; margin:0; border-radius:8px; }
+QScrollBar::handle:vertical { background:#829889; min-height:64px; border:5px solid #26302b; border-radius:12px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QMenu { background:#303b35; color:#e7ece8; border:1px solid #68796e; }
+QMenu::item { padding:18px 24px; min-height:42px; }
+QMenu::item:selected { background:#607866; }
 QPushButton { background:#3a4540; color:#e7ece8; border:1px solid #56635b; border-radius:8px; padding:5px 8px; }
 QPushButton:checked { background:#607866; border:2px solid #a0b7a3; color:#ffffff; }
 QPushButton:pressed { background:#536257; }

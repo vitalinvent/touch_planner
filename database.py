@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -21,6 +22,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "daily_item_height": 35,
     "penalty_item_height": 58,
     "search_prefix": "",
+    "task_search_enabled": True,
+    "ai_task_check_enabled": True,
     "web_enabled": True,
     "web_port": 8765,
     "daily_min_tasks": 24,
@@ -43,6 +46,52 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Misc
     "auto_fullscreen": True,
 }
+
+
+_NUMBERED_TASK_RE = re.compile(r"^\s*(\d{1,4}(?:\.\d{1,4})*)\s*[·|]\s*(.+?)\s*[·|]\s*(.+?)\s*$")
+
+
+def _parse_structured_task(text: str) -> tuple[str, str, str] | None:
+    match = _NUMBERED_TASK_RE.match(str(text))
+    if not match:
+        return None
+    return match.group(1), match.group(2).strip(), match.group(3).strip()
+
+
+def _normalize_topic(text: str) -> str:
+    return re.sub(r"[^\w]+", " ", str(text).casefold(), flags=re.UNICODE).strip()
+
+
+def _normalize_import_text(text: str) -> str:
+    value = str(text).strip()
+    parsed = _parse_structured_task(value)
+    if parsed:
+        value = parsed[1] + " " + parsed[2]
+    else:
+        value = re.sub(r"^\s*\d{1,4}(?:\.\d{1,4})*\s*[·|]\s*", "", value)
+    return re.sub(r"[^\w]+", " ", value.casefold(), flags=re.UNICODE).strip()
+
+
+def _source_marker(text: str) -> str:
+    match = re.search(r"\[\s*исходный\s+пункт\s+([^\]]+)\]", str(text).casefold())
+    return _normalize_topic(match.group(1)) if match else ""
+
+
+def _topics_match(left: str, right: str) -> bool:
+    left_marker, right_marker = _source_marker(left), _source_marker(right)
+    if left_marker and right_marker and left_marker == right_marker:
+        return True
+    left_tokens = set(_normalize_topic(left).split())
+    right_tokens = set(_normalize_topic(right).split())
+    if not left_tokens or not right_tokens:
+        return False
+    overlap = len(left_tokens & right_tokens)
+    return overlap / min(len(left_tokens), len(right_tokens)) >= 0.85
+
+
+def _near_duplicate(left: str, right: str) -> bool:
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, left, right).ratio() >= 0.93
 
 
 class Database:
@@ -84,6 +133,8 @@ class Database:
                     coverage_pct REAL NOT NULL DEFAULT 0,
                     child_task_ids TEXT NOT NULL DEFAULT '',
                     completed_child_task_ids TEXT NOT NULL DEFAULT '',
+                    display_code TEXT NOT NULL DEFAULT '',
+                    parent_id TEXT,
                     created_at TEXT NOT NULL
                 );
 
@@ -145,6 +196,8 @@ class Database:
             )
             self._ensure_column(con, "global_tasks", "child_task_ids", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(con, "global_tasks", "completed_child_task_ids", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(con, "global_tasks", "display_code", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(con, "global_tasks", "parent_id", "TEXT")
             self._ensure_column(con, "daily_tasks", "global_task_id", "TEXT")
             self._ensure_column(con, "penalty_tasks", "last_counted_date", "TEXT NOT NULL DEFAULT ''")
             for key, value in DEFAULT_SETTINGS.items():
@@ -193,30 +246,253 @@ class Database:
                 con.execute("DELETE FROM daily_plans")
                 con.execute("DELETE FROM penalty_tasks")
             existing = {
-                row[0].strip().casefold()
+                _normalize_import_text(row[0])
                 for row in con.execute("SELECT text FROM global_tasks")
             }
-            position = con.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM global_tasks").fetchone()[0]
+            position = int(con.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM global_tasks").fetchone()[0])
             inserted = 0
+            code_to_id: dict[str, str] = {}
+            import uuid
             for text in clean:
-                key = text.casefold()
-                if key in existing:
+                parsed = _parse_structured_task(text)
+                normalized = _normalize_import_text(text)
+                if normalized in existing:
                     continue
-                import uuid
+                task_id = uuid.uuid4().hex
+                display_code = parsed[0] if parsed else ""
+                parent_id = None
+                if display_code and "." in display_code:
+                    parent_code = display_code.rsplit(".", 1)[0]
+                    parent_id = code_to_id.get(parent_code)
+                    if parent_id is None:
+                        row = con.execute("SELECT id FROM global_tasks WHERE display_code=?", (parent_code,)).fetchone()
+                        parent_id = str(row[0]) if row else None
                 con.execute(
-                    "INSERT INTO global_tasks(id, text, position, coverage_pct, created_at) VALUES(?, ?, ?, 0, ?)",
-                    (uuid.uuid4().hex, text, position, now),
+                    "INSERT INTO global_tasks(id, text, position, coverage_pct, display_code, parent_id, created_at) "
+                    "VALUES(?, ?, ?, 0, ?, ?, ?)",
+                    (task_id, text, position, display_code, parent_id, now),
                 )
-                existing.add(key)
+                if display_code:
+                    code_to_id[display_code] = task_id
+                existing.add(normalized)
                 position += 1
                 inserted += 1
         return inserted
 
+    def merge_updated_global_tasks(self, tasks: Iterable[str]) -> dict[str, int]:
+        """Merge an updated CSV, placing unseen detailed rows under matching source topics.
+
+        A CSV row such as ``0001 · Topic [source 1] · New detail`` is matched to an
+        existing root row by its topic segment. A new child is stored as
+        ``0017.0001 · Topic [source 1] · New detail`` directly after its parent /
+        previous siblings. Existing text is never duplicated.
+        """
+        incoming = [str(x).strip() for x in tasks if str(x).strip()]
+        if not incoming:
+            return {"added": 0, "duplicates": 0, "matched_anchors": 0}
+        import uuid
+        now = datetime.now().isoformat(timespec="seconds")
+        added = duplicates = 0
+        matched_anchor_ids: set[str] = set()
+        with self.connection() as con:
+            rows = [dict(row) for row in con.execute(
+                "SELECT id, text, position, display_code, parent_id FROM global_tasks ORDER BY position, id"
+            ).fetchall()]
+
+            # Backfill a display code for rows created by previous app versions.
+            for row in rows:
+                if not row.get("display_code"):
+                    parsed = _parse_structured_task(row["text"])
+                    if parsed:
+                        row["display_code"] = parsed[0]
+                        con.execute("UPDATE global_tasks SET display_code=? WHERE id=?", (parsed[0], row["id"]))
+
+            # Reconstruct hierarchy for previously imported numbered rows, whose
+            # internal parent_id may not have existed before this schema version.
+            rows_by_code = {str(x.get("display_code")): x for x in rows if x.get("display_code")}
+            for row in rows:
+                code = str(row.get("display_code") or "")
+                if "." not in code or row.get("parent_id"):
+                    continue
+                parent = rows_by_code.get(code.rsplit(".", 1)[0])
+                if parent:
+                    row["parent_id"] = parent["id"]
+                    con.execute("UPDATE global_tasks SET parent_id=? WHERE id=?", (parent["id"], row["id"]))
+
+            by_text: dict[str, dict[str, Any]] = {}
+            roots_by_topic: dict[str, dict[str, Any]] = {}
+            by_code: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                by_text[_normalize_import_text(row["text"])] = row
+                code = str(row.get("display_code") or "")
+                if code:
+                    by_code[code] = row
+                parsed = _parse_structured_task(row["text"])
+                if parsed and "." not in (code or parsed[0]):
+                    roots_by_topic.setdefault(_normalize_topic(parsed[1]), row)
+
+            # Also recognize root topics where code is stored separately but the
+            # text was edited/normalized in a prior version.
+            for row in rows:
+                parsed = _parse_structured_task(row["text"])
+                if parsed and "." not in parsed[0]:
+                    roots_by_topic.setdefault(_normalize_topic(parsed[1]), row)
+
+            def row_code(row: dict[str, Any]) -> str:
+                code = str(row.get("display_code") or "")
+                if not code:
+                    parsed = _parse_structured_task(row["text"])
+                    code = parsed[0] if parsed else ""
+                return code
+
+            # Reuse the last source-topic anchor for simple CSVs that list a
+            # matched anchor first and then its new details.
+            last_anchor: dict[str, Any] | None = None
+            last_child_count: dict[str, int] = {}
+
+            for raw in incoming:
+                parsed = _parse_structured_task(raw)
+                normalized = _normalize_import_text(raw)
+                existing_match = by_text.get(normalized)
+                if existing_match is None:
+                    existing_match = next(
+                        (row for existing_key, row in by_text.items() if _near_duplicate(normalized, existing_key)),
+                        None,
+                    )
+                if existing_match:
+                    last_anchor = existing_match
+                    duplicates += 1
+                    matched_anchor_ids.add(str(existing_match.get("parent_id") or existing_match["id"]))
+                    continue
+
+                anchor: dict[str, Any] | None = None
+                if parsed:
+                    topic_key = _normalize_topic(parsed[1])
+                    anchor = roots_by_topic.get(topic_key)
+                    if anchor is None:
+                        # Existing plans may have been imported without numbered
+                        # topic fields; recognize a sufficiently close topic phrase.
+                        candidates = []
+                        for candidate in rows:
+                            if candidate.get("parent_id"):
+                                continue
+                            candidate_parsed = _parse_structured_task(candidate["text"])
+                            candidate_topic = candidate_parsed[1] if candidate_parsed else candidate["text"]
+                            if _topics_match(parsed[1], candidate_topic):
+                                candidates.append(candidate)
+                        if len(candidates) == 1:
+                            anchor = candidates[0]
+                if anchor is None and last_anchor is not None:
+                    anchor = last_anchor
+                if anchor is None:
+                    # No reliable anchor: append as a regular global task, rather
+                    # than guessing a potentially incorrect parent relationship.
+                    task_id = uuid.uuid4().hex
+                    code = parsed[0] if parsed else ""
+                    insert_pos = len(rows)
+                    text = raw
+                    con.execute(
+                        "INSERT INTO global_tasks(id,text,position,coverage_pct,display_code,parent_id,created_at) "
+                        "VALUES(?,?,?,0,?,NULL,?)",
+                        (task_id, text, insert_pos, code, now),
+                    )
+                    new_row = {"id": task_id, "text": text, "position": insert_pos,
+                               "display_code": code, "parent_id": None}
+                    rows.append(new_row)
+                    by_text[normalized] = new_row
+                    if parsed and "." not in parsed[0]:
+                        roots_by_topic.setdefault(_normalize_topic(parsed[1]), new_row)
+                    if code:
+                        by_code[code] = new_row
+                    added += 1
+                    last_anchor = new_row
+                    continue
+
+                # Resolve nested anchors to their top-level parent.
+                root = anchor
+                if anchor.get("parent_id"):
+                    root = next((x for x in rows if x["id"] == anchor["parent_id"]), anchor)
+                matched_anchor_ids.add(str(root["id"]))
+                base_code = row_code(root)
+                if not base_code:
+                    # Assign a stable 4-digit root code for a previously unnumbered
+                    # anchor before adding its first child.
+                    base_code = f"{int(root['position']) + 1:04d}"
+                    root["display_code"] = base_code
+                    con.execute("UPDATE global_tasks SET display_code=? WHERE id=?", (base_code, root["id"]))
+                    parsed_root = _parse_structured_task(root["text"])
+                    if parsed_root is None:
+                        root["text"] = f"{base_code} · {root['text']}"
+                        con.execute("UPDATE global_tasks SET text=? WHERE id=?", (root["text"], root["id"]))
+                        by_text[_normalize_import_text(root["text"])] = root
+                    by_code[base_code] = root
+
+                # A repeated imported detail is a duplicate even if its CSV code differs.
+                incoming_payload = _normalize_import_text(raw)
+                if incoming_payload in by_text:
+                    duplicates += 1
+                    last_anchor = by_text[incoming_payload]
+                    continue
+
+                child_number = last_child_count.get(root["id"], 0)
+                if child_number == 0:
+                    prefix = base_code + "."
+                    child_number = max(
+                        (int(str(x.get("display_code") or "").rsplit(".", 1)[-1])
+                         for x in rows if str(x.get("display_code") or "").startswith(prefix)
+                         and str(x.get("display_code") or "").count(".") == base_code.count(".") + 1
+                         and str(x.get("display_code") or "").rsplit(".", 1)[-1].isdigit()),
+                        default=0,
+                    )
+                child_number += 1
+                last_child_count[root["id"]] = child_number
+                child_code = f"{base_code}.{child_number:04d}"
+
+                if parsed:
+                    topic, detail = parsed[1], parsed[2]
+                else:
+                    # Preserve a plain incoming row verbatim after the generated ID.
+                    topic, detail = "Дополнение", raw
+                child_text = f"{child_code} · {topic} · {detail}"
+                child_norm = _normalize_import_text(child_text)
+                if child_norm in by_text:
+                    duplicates += 1
+                    last_anchor = by_text[child_norm]
+                    continue
+
+                # Keep children together immediately after the root's existing children.
+                root_position = next(i for i, x in enumerate(rows) if x["id"] == root["id"])
+                child_indices = [i for i, x in enumerate(rows) if x.get("parent_id") == root["id"]]
+                insert_index = max([root_position, *child_indices]) + 1
+                task_id = uuid.uuid4().hex
+                new_row = {"id": task_id, "text": child_text, "position": insert_index,
+                           "display_code": child_code, "parent_id": root["id"]}
+                rows.insert(insert_index, new_row)
+                for pos, row in enumerate(rows):
+                    row["position"] = pos
+                con.execute(
+                    "INSERT INTO global_tasks(id,text,position,coverage_pct,display_code,parent_id,created_at) "
+                    "VALUES(?,?,?,0,?,?,?)",
+                    (task_id, child_text, insert_index, child_code, root["id"], now),
+                )
+                for pos, row in enumerate(rows):
+                    if row["id"] != task_id:
+                        con.execute("UPDATE global_tasks SET position=? WHERE id=?", (pos, row["id"]))
+                by_text[child_norm] = new_row
+                by_code[child_code] = new_row
+                added += 1
+                last_anchor = root
+
+            # Keep positions contiguous and deterministic after mixed inserts.
+            for pos, row in enumerate(rows):
+                con.execute("UPDATE global_tasks SET position=? WHERE id=?", (pos, row["id"]))
+        return {"added": added, "duplicates": duplicates, "matched_anchors": len(matched_anchor_ids)}
+
     def global_tasks(self) -> list[dict[str, Any]]:
         with self.connection() as con:
             rows = con.execute(
-                "SELECT id, text, position, coverage_pct, child_task_ids, completed_child_task_ids "
-                "FROM global_tasks ORDER BY position, id"
+                "SELECT id, text, position, coverage_pct, child_task_ids, completed_child_task_ids, "
+                "display_code, parent_id FROM global_tasks ORDER BY position, id"
             ).fetchall()
         return [dict(row) for row in rows]
 

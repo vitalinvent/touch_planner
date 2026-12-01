@@ -68,12 +68,17 @@ class WebPlannerTests(unittest.TestCase):
                 self.assertEqual(toggle.status, 200)
                 self.assertTrue(result["ok"])
                 self.assertTrue(db.daily_plan(today)["tasks"][0]["completed"])
-                conn.request("POST", "/api/settings", json.dumps({"search_prefix": "разбери ", "web_port": 8765}), {"Content-Type": "application/json"})
+                conn.request("POST", "/api/settings", json.dumps({
+                    "search_prefix": "разбери ", "web_port": 8765,
+                    "task_search_enabled": False, "ai_task_check_enabled": False,
+                }), {"Content-Type": "application/json"})
                 settings_response = conn.getresponse()
                 settings_result = json.loads(settings_response.read().decode("utf-8"))
                 self.assertEqual(settings_response.status, 200)
                 self.assertTrue(settings_result["ok"])
                 self.assertEqual(db.get_settings()["search_prefix"], "разбери ")
+                self.assertFalse(db.get_settings()["task_search_enabled"])
+                self.assertFalse(db.get_settings()["ai_task_check_enabled"])
                 conn.close()
             finally:
                 server.shutdown()

@@ -304,11 +304,13 @@ class Planner:
         self.db.refresh_child_coverage()
         # Once a topic has decomposed children, their explicit completion IDs are
         # the source of truth. Semantic AI coverage is used for not-yet-decomposed rows.
+        settings = self._settings()
+        if not bool(settings.get("ai_task_check_enabled", True)):
+            return {"updated": 0, "ai_error": None, "ai_disabled": True}
         global_tasks = [x for x in self.db.global_tasks() if not str(x.get("child_task_ids") or "").strip()]
         completed = self.db.completed_materials(limit=150)
         if not global_tasks or not completed:
             return {"updated": 0, "ai_error": None}
-        settings = self._settings()
         updates: dict[str, float] = {}
         ai_error = None
         # Keep prompts bounded while allowing many global rows.
@@ -363,6 +365,8 @@ class Planner:
         pending_penalties = self.db.penalty_tasks(include_ready=False)
         if not pending_penalties:
             return {"updated": updated_count, "ready": 0, "ai_error": None}
+        if not bool(self._settings().get("ai_task_check_enabled", True)):
+            return {"updated": updated_count, "ready": 0, "ai_error": None, "ai_disabled": True}
         completed = self.db.completed_materials(limit=250)
         ready_ids: set[int] = set()
         ai_error = None

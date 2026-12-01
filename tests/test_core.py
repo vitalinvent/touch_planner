@@ -155,6 +155,77 @@ class PlannerCoreTests(unittest.TestCase):
         # Decomposed topics use their explicit child-ID completion ratio.
         self.assertGreater(self.db.global_progress(), 0)
 
+    def test_updated_csv_inserts_subversion_after_matching_topic(self):
+        db = Database(Path(self.temp.name) / "updated.sqlite3")
+        parent = "0017 · Python — базовый и продвинутый язык [исходный пункт 1] · Освоить декораторы функций, functools.wraps и декораторы с параметрами"
+        incoming = "0001 · Python — базовый и продвинутый язык [исходный пункт 1] · Разобрать контекстные менеджеры, with, __enter__, __exit__ и contextlib"
+        db.import_global_tasks([parent], replace=True)
+        result = db.merge_updated_global_tasks([incoming])
+        rows = db.global_tasks()
+        self.assertEqual(result["added"], 1)
+        self.assertEqual(result["matched_anchors"], 1)
+        self.assertEqual(rows[0]["text"], parent)
+        self.assertEqual(rows[1]["text"], "0017.0001 · Python — базовый и продвинутый язык [исходный пункт 1] · Разобрать контекстные менеджеры, with, __enter__, __exit__ и contextlib")
+        self.assertEqual(rows[1]["parent_id"], rows[0]["id"])
+        self.assertEqual(rows[1]["display_code"], "0017.0001")
+
+    def test_updated_csv_skips_duplicates_and_numbers_siblings(self):
+        db = Database(Path(self.temp.name) / "siblings.sqlite3")
+        parent = "0017 · Python — базовый и продвинутый язык [исходный пункт 1] · Освоить декораторы функций"
+        row_a = "0001 · Python — базовый и продвинутый язык [исходный пункт 1] · Разобрать контекстные менеджеры with"
+        row_b = "0002 · Python — базовый и продвинутый язык [исходный пункт 1] · Изучить генераторы и yield"
+        db.import_global_tasks([parent], replace=True)
+        first = db.merge_updated_global_tasks([row_a, row_b])
+        second = db.merge_updated_global_tasks([row_a, row_b])
+        rows = db.global_tasks()
+        self.assertEqual(first["added"], 2)
+        self.assertEqual(second["added"], 0)
+        self.assertEqual(second["duplicates"], 2)
+        self.assertEqual(rows[1]["display_code"], "0017.0001")
+        self.assertEqual(rows[2]["display_code"], "0017.0002")
+        self.assertEqual([x["position"] for x in rows], list(range(3)))
+
+    def test_updated_csv_matches_stable_source_marker_when_topic_title_changes(self):
+        db = Database(Path(self.temp.name) / "source-marker.sqlite3")
+        parent = "0017 · Python — базовый язык [исходный пункт 1] · Декораторы"
+        incoming = "0001 · Python — полный курс и практика [исходный пункт 1] · Контекстные менеджеры"
+        db.import_global_tasks([parent], replace=True)
+        result = db.merge_updated_global_tasks([incoming])
+        rows = db.global_tasks()
+        self.assertEqual(result["added"], 1)
+        self.assertTrue(rows[1]["text"].startswith("0017.0001 · Python — полный курс и практика"))
+        self.assertEqual(rows[1]["parent_id"], rows[0]["id"])
+
+    def test_updated_csv_appends_after_existing_numbered_children(self):
+        db = Database(Path(self.temp.name) / "existing-children.sqlite3")
+        parent = "0017 · Python — базовый и продвинутый язык [исходный пункт 1] · Основы Python"
+        old_child = "0017.0001 · Python — базовый и продвинутый язык [исходный пункт 1] · Освоить декораторы"
+        new_child = "0002 · Python — базовый и продвинутый язык [исходный пункт 1] · Разобрать генераторы"
+        db.import_global_tasks([parent, old_child], replace=True)
+        db.merge_updated_global_tasks([new_child])
+        rows = db.global_tasks()
+        self.assertEqual([x["display_code"] for x in rows], ["0017", "0017.0001", "0017.0002"])
+        self.assertEqual(rows[2]["parent_id"], rows[0]["id"])
+
+    def test_updated_csv_can_use_plain_matched_anchor_then_append_details(self):
+        db = Database(Path(self.temp.name) / "plain-anchor.sqlite3")
+        db.import_global_tasks(["Тема: Kubernetes networking"], replace=True)
+        result = db.merge_updated_global_tasks([
+            "Тема: Kubernetes networking",
+            "Разобрать ClusterIP и Service discovery",
+        ])
+        rows = db.global_tasks()
+        self.assertEqual(result["added"], 1)
+        self.assertIn("Разобрать ClusterIP", rows[1]["text"])
+        self.assertEqual(rows[1]["parent_id"], rows[0]["id"])
+
+    def test_ai_task_checks_can_be_disabled(self):
+        self.db.set_settings({"ai_task_check_enabled": False})
+        # Coverage still synchronizes explicitly marked daily child IDs without calling AI.
+        result = self.planner.refresh_global_coverage()
+        self.assertTrue(result.get("ai_disabled"))
+        self.assertIsNone(result["ai_error"])
+
 
 if __name__ == "__main__":
     unittest.main()
