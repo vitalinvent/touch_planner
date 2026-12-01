@@ -244,7 +244,7 @@ class PlannerRequestHandler(BaseHTTPRequestHandler):
             if path == "/auth":
                 settings = self.server.db.get_settings()
                 username = str(settings.get("web_username", "admin"))
-                password = str(settings.get("web_password", "N3pLJanoucUbPVZ5XKA6"))
+                password = str(settings.get("web_password", "planner123"))
                 supplied_user = str(data.get("username", ""))
                 supplied_pass = str(data.get("password", ""))
                 if not (hmac.compare_digest(supplied_user, username) and hmac.compare_digest(supplied_pass, password)):

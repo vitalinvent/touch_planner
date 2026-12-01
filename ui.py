@@ -162,10 +162,22 @@ class SettingsDialog(QDialog):
         self.web_enabled = QCheckBox("Запустить веб-интерфейс в локальной сети")
         self.web_enabled.setChecked(bool(settings.get("web_enabled", True)))
         self.web_port = self._spin(settings, "web_port", 1024, 65535, 8765)
+        self.web_password = QLineEdit()
+        self.web_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.web_password.setPlaceholderText("Оставьте пустым, чтобы не менять пароль")
+        self.web_password.setClearButtonEnabled(True)
+        self.web_password_confirm = QLineEdit()
+        self.web_password_confirm.setEchoMode(QLineEdit.EchoMode.Password)
+        self.web_password_confirm.setPlaceholderText("Повторите новый пароль")
+        self.web_password_confirm.setClearButtonEnabled(True)
         web_form.addRow(self.web_enabled)
         web_form.addRow("Порт веб-интерфейса", self.web_port)
+        web_form.addRow("Новый пароль веб-доступа", self.web_password)
+        web_form.addRow("Подтверждение нового пароля", self.web_password_confirm)
         web_note = QLabel("Открывайте http://IP_ЭТОГО_КОМПЬЮТЕРА:ПОРТ с другого устройства в той же сети. "
-                          "Доступ без пароля; не публикуйте порт в интернете и используйте только доверенную локальную сеть.")
+                          "Для входа используются логин и пароль из настроек приложения. "
+                          "Оставьте оба поля пароля пустыми, чтобы сохранить текущий пароль. "
+                          "Новый пароль должен содержать не менее 8 символов. Не публикуйте HTTP-порт в интернете.")
         web_note.setWordWrap(True)
         web_note.setObjectName("settingsNote")
         web_form.addRow(web_note)
@@ -179,11 +191,27 @@ class SettingsDialog(QDialog):
             button.setMinimumHeight(64)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cancel_button.clicked.connect(self.reject)
-        self.save_button.clicked.connect(self.accept)
+        self.save_button.clicked.connect(self._validate_and_accept)
         footer.addWidget(self.cancel_button, 1)
         footer.addWidget(self.save_button, 1)
         root.addLayout(footer)
         self.setStyleSheet(DIALOG_STYLE)
+
+    def _validate_and_accept(self) -> None:
+        password = self.web_password.text()
+        confirmation = self.web_password_confirm.text()
+        if bool(password) != bool(confirmation):
+            QMessageBox.warning(self, "Веб-доступ", "Заполните оба поля нового пароля или оставьте оба пустыми.")
+            return
+        if password and len(password) < 8:
+            QMessageBox.warning(self, "Веб-доступ", "Новый пароль должен содержать не менее 8 символов.")
+            return
+        if password and password != confirmation:
+            QMessageBox.warning(self, "Веб-доступ", "Пароли не совпадают.")
+            self.web_password_confirm.clear()
+            self.web_password_confirm.setFocus()
+            return
+        self.accept()
 
     @staticmethod
     def _scroll_page(page: QWidget) -> QScrollArea:
@@ -218,7 +246,7 @@ class SettingsDialog(QDialog):
         return control
 
     def values(self) -> dict[str, Any]:
-        return {
+        values = {
             "hours_per_day": self.hours.value(), "days_per_week": self.days.value(),
             "task_font_size": self.font_size.value(), "covered_threshold": self.covered.value(),
             "semantic_match_threshold": self.match.value(), "daily_min_tasks": self.minimum.value(),
@@ -237,6 +265,10 @@ class SettingsDialog(QDialog):
             "daily_time": self.day_time.time().toString("HH:mm"),
             "penalty_time": self.penalty_time.time().toString("HH:mm"),
         }
+        new_password = self.web_password.text()
+        if new_password:
+            values["web_password"] = new_password
+        return values
 
 
 class TouchScrollArea(QScrollArea):
@@ -778,6 +810,14 @@ class MainWindow(QMainWindow):
         settings = self.db.get_settings()
         enabled = bool(settings.get("web_enabled", True))
         port = int(settings.get("web_port", 8765))
+        if self.web_server and enabled:
+            current_port = int(self.web_server.server_address[1])
+            if current_port == port:
+                # Settings are read from SQLite for every login/request. Keep the
+                # running server (and current browser sessions) when only values
+                # such as the web password have changed.
+                log_event("web server kept running", port=port)
+                return
         if self.web_server:
             try:
                 self.web_server.shutdown()

@@ -43,6 +43,45 @@ class WebPlannerTests(unittest.TestCase):
         tasks = parse_csv_text("\ufeffЗадача;Комментарий\nPython;one\nLinux;two\nPython;duplicate\n")
         self.assertEqual(tasks, ["Python", "Linux"])
 
+    def test_password_rotation_changes_next_login_without_killing_existing_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "test.sqlite3")
+            server = create_server(db, Planner(db), 0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                headers = {"Content-Type": "application/json"}
+                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "planner123"}), headers)
+                first_login = conn.getresponse()
+                self.assertEqual(first_login.status, 200)
+                cookie = first_login.getheader("Set-Cookie").split(";", 1)[0]
+                first_login.read()
+
+                # The UI writes the new password to the same SQLite settings table.
+                db.set_settings({"web_password": "newsecret123"})
+
+                # Active browser session remains valid; new login uses the rotated password.
+                conn.request("GET", "/api/state", headers={"Cookie": cookie})
+                existing_session = conn.getresponse()
+                self.assertEqual(existing_session.status, 200)
+                existing_session.read()
+
+                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "planner123"}), headers)
+                old_login = conn.getresponse()
+                self.assertEqual(old_login.status, 401)
+                old_login.read()
+
+                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "newsecret123"}), headers)
+                new_login = conn.getresponse()
+                self.assertEqual(new_login.status, 200)
+                new_login.read()
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
     def test_http_state_and_toggle_api(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "test.sqlite3")
@@ -60,7 +99,7 @@ class WebPlannerTests(unittest.TestCase):
                 unauthorized = conn.getresponse()
                 self.assertEqual(unauthorized.status, 401)
                 unauthorized.read()
-                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "N3pLJanoucUbPVZ5XKA6"}), {"Content-Type": "application/json"})
+                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "planner123"}), {"Content-Type": "application/json"})
                 login = conn.getresponse()
                 self.assertEqual(login.status, 200)
                 login.read()

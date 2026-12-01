@@ -28,7 +28,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "web_port": 8765,
     # LAN web login defaults; change these values before exposing the server.
     "web_username": "admin",
-    "web_password": "N3pLJanoucUbPVZ5XKA6",
+    "web_password": "planner123",
     "daily_min_tasks": 24,
     "daily_steps_per_global": 2,
     "covered_threshold": 90,
