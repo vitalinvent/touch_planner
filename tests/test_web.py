@@ -60,7 +60,7 @@ class WebPlannerTests(unittest.TestCase):
                 unauthorized = conn.getresponse()
                 self.assertEqual(unauthorized.status, 401)
                 unauthorized.read()
-                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "planner123"}), {"Content-Type": "application/json"})
+                conn.request("POST", "/auth", json.dumps({"username": "admin", "password": "N3pLJanoucUbPVZ5XKA6"}), {"Content-Type": "application/json"})
                 login = conn.getresponse()
                 self.assertEqual(login.status, 200)
                 login.read()
