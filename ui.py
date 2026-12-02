@@ -975,16 +975,13 @@ class MainWindow(QMainWindow):
         else:
             self.daily_btn.setToolTip(label)
         if label == "Интеллектуальная загрузка CSV":
-            settings = result.get("settings", {})
-
             summary = (
-                f"Добавлено: {result.get('added', 0)} · "
-                f"Пропущено: {result.get('duplicates', 0)}\n"
-                f"Сравнений: {result.get('comparisons', 0)} · "
+                f"Добавлено: {result.get('added', 0)}\n"
+                f"Пропущено по смысловому пересечению: {result.get('duplicates', 0)}\n"
+                f"Сравнений выполнено: {result.get('comparisons', 0)}\n"
                 f"AI-запросов: {result.get('requests', 0)}\n"
-                f"Обработано: {result.get('processed', 0)} · "
-                f"Осталось: {result.get('remaining', 0)}\n"
-                f"Настройки: {settings}"
+                f"Обработано: {result.get('processed', 0)}; осталось: {result.get('remaining', 0)}\n"
+                f"Настройки: {result.get('settings', {})}"
             )
             if result.get("ai_error"):
                 summary += "\n\nОстановлено из-за ошибки нейросети: " + str(result["ai_error"])
