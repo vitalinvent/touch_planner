@@ -45,21 +45,12 @@ class SemanticImportFakeAI:
         self.calls = []
 
     def chat_json(self, system_prompt, user_prompt):
-        import json
         self.calls.append(user_prompt)
-        payload = json.loads(user_prompt.split("Данные для сравнения (JSON):\n", 1)[1])
-        results = []
-        for item in payload["items"]:
-            candidate = item["task"].casefold()
-            match = next((row for row in item["candidates"]
-                          if "threading" in candidate and "threading" in row["text"].casefold()), None)
-            results.append({
-                "csv_index": item["csv_index"],
-                "overlap": bool(match),
-                "matched_id": match["id"] if match else None,
-                "reason": "same subject" if match else "different material",
-            })
-        return {"results": results}
+        import re
+        candidate = user_prompt.split("Задача из CSV:\n", 1)[1].split("\n\nУже существующая", 1)[0].casefold()
+        existing = user_prompt.split("\n\nУже существующая", 1)[1].split(":\n", 1)[1].split("\n\nОпредели", 1)[0].casefold()
+        overlap = ("threading" in candidate and "threading" in existing)
+        return {"overlap": overlap, "reason": "same subject" if overlap else "different material"}
 
 
 class DecompositionTrackingAI(FakeAI):
@@ -262,7 +253,6 @@ class PlannerCoreTests(unittest.TestCase):
     def test_intelligent_import_adds_only_semantically_distinct_rows_and_reports_progress(self):
         db = Database(Path(self.temp.name) / "intelligent.sqlite3")
         db.import_global_tasks(["Python threading and concurrency", "Docker containers"], replace=True)
-        db.set_settings({"compare_batch_size": 1, "compare_parallelism": 1})
         planner = Planner(db)
         fake = SemanticImportFakeAI()
         planner._client = lambda: fake
@@ -276,61 +266,8 @@ class PlannerCoreTests(unittest.TestCase):
         self.assertEqual(result["duplicates"], 1)
         self.assertEqual(result["remaining"], 0)
         self.assertEqual(rows[-1]["text"], "Практика Kubernetes networking")
-        self.assertEqual(len(fake.calls), 2)
-        self.assertTrue(any("CSV 1/2" in text for text in updates))
-        self.assertTrue(any("обработано 2/2" in text for text in updates))
-
-    def test_intelligent_import_batches_csv_rows_and_limits_candidate_pool(self):
-        import json
-        db = Database(Path(self.temp.name) / "intelligent-batch.sqlite3")
-        db.import_global_tasks([f"Existing subject {i}" for i in range(18)], replace=True)
-        db.set_settings({"compare_batch_size": 2, "compare_candidates": 4, "compare_parallelism": 1})
-        planner = Planner(db)
-        fake = SemanticImportFakeAI()
-        planner._client = lambda: fake
-        result = planner.intelligent_import([f"New unique task {i}" for i in range(5)])
-        self.assertEqual(result["added"], 5)
-        self.assertEqual(len(fake.calls), 3)  # ceil(5 / batch-size 2)
-        first_payload = json.loads(fake.calls[0].split("Данные для сравнения (JSON):\n", 1)[1])
-        self.assertLessEqual(len(first_payload["items"][0]["candidates"]), 4)
-        self.assertEqual(result["candidate_limit"], 4)
-        self.assertEqual(result["batch_size"], 2)
-
-    def test_intelligent_import_mode_defaults_and_parallelism_settings(self):
-        import json
-        import threading
-        import time
-
-        db = Database(Path(self.temp.name) / "intelligent-parallel.sqlite3")
-        db.import_global_tasks(["Existing reference"], replace=True)
-        db.set_settings({"compare_mode": "fast", "compare_candidates": 5,
-                         "compare_batch_size": 1, "compare_parallelism": 3})
-        planner = Planner(db)
-
-        class ParallelAI:
-            def __init__(self):
-                self.lock = threading.Lock()
-                self.active = 0
-                self.maximum = 0
-
-            def chat_json(self, system_prompt, user_prompt):
-                payload = json.loads(user_prompt.split("Данные для сравнения (JSON):\n", 1)[1])
-                with self.lock:
-                    self.active += 1
-                    self.maximum = max(self.maximum, self.active)
-                time.sleep(0.04)
-                with self.lock:
-                    self.active -= 1
-                return {"results": [{"csv_index": item["csv_index"], "overlap": False}
-                                     for item in payload["items"]]}
-
-        fake = ParallelAI()
-        planner._client = lambda: fake
-        result = planner.intelligent_import([f"Parallel new task {i}" for i in range(6)])
-        self.assertEqual(result["added"], 6)
-        self.assertGreaterEqual(fake.maximum, 2)
-        self.assertEqual(result["mode"], "fast")
-        self.assertEqual(result["parallelism"], 3)
+        self.assertEqual(len(fake.calls), 3)
+        self.assertTrue(any("общий список 2/2" in text for text in updates))
 
     def test_intelligent_import_stops_safely_if_model_fails(self):
         db = Database(Path(self.temp.name) / "intelligent-fail.sqlite3")

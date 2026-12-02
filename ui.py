@@ -127,48 +127,13 @@ class SettingsDialog(QDialog):
         for label, control in [
             ("Провайдер", self.provider), ("Base URL", self.base_url),
             ("Модель", self.model), ("API key", self.api_key),
-            ("Temperature", self.temp), ("Тайм-аут обычных запросов, сек.", self.timeout),
-            ("Thinking для обычных запросов", self.thinking),
+            ("Temperature", self.temp), ("Тайм-аут, сек.", self.timeout),
+            ("Режим рассуждения", self.thinking),
         ]:
             ai_form.addRow(label, control)
-
-        compare_title = QLabel("ИНТЕЛЛЕКТУАЛЬНОЕ СРАВНЕНИЕ CSV")
-        compare_title.setObjectName("settingsNote")
-        ai_form.addRow(compare_title)
-        self.compare_mode = QComboBox()
-        self.compare_mode.addItem("Точный — до 30 кандидатов", "exact")
-        self.compare_mode.addItem("Сбалансированный — до 10 кандидатов", "balanced")
-        self.compare_mode.addItem("Быстрый — до 5 кандидатов", "fast")
-        self.compare_mode.setCurrentIndex(max(0, self.compare_mode.findData(settings.get("compare_mode", "balanced"))))
-        self.compare_candidates = self._spin(settings, "compare_candidates", 1, 50, 10)
-        self.compare_batch_size = self._spin(settings, "compare_batch_size", 1, 10, 3)
-        self.compare_parallelism = self._spin(settings, "compare_parallelism", 1, 4, 1)
-        self.compare_thinking = QCheckBox("Включить Thinking только для сравнения CSV")
-        self.compare_thinking.setChecked(bool(settings.get("compare_thinking", False)))
-        self.compare_max_tokens = self._spin(settings, "compare_max_tokens", 128, 2048, 512)
-        self.compare_timeout = self._spin(settings, "compare_timeout", 30, 300, 180)
-        ai_form.addRow("Режим сравнения", self.compare_mode)
-        ai_form.addRow("Кандидатов для AI на одну CSV-задачу", self.compare_candidates)
-        ai_form.addRow("CSV-задач в одном запросе", self.compare_batch_size)
-        ai_form.addRow("Параллельных запросов", self.compare_parallelism)
-        ai_form.addRow("Thinking при сравнении", self.compare_thinking)
-        ai_form.addRow("Максимум токенов ответа", self.compare_max_tokens)
-        ai_form.addRow("Тайм-аут сравнения, сек.", self.compare_timeout)
-        self.compare_mode.currentIndexChanged.connect(self._apply_compare_mode_preset)
-        compare_note = QLabel(
-            "Локальный поиск быстро отбирает наиболее похожие строки, но не принимает решение о дубле. "
-            "Окончательное решение остаётся за нейросетью. Точный режим использует больше кандидатов, "
-            "быстрый — меньше кандидатов, более крупные пакеты и больше параллельных запросов. "
-            "Thinking для сравнения настраивается независимо от обычной генерации."
-        )
-        compare_note.setWordWrap(True)
-        compare_note.setObjectName("settingsNote")
-        ai_form.addRow(compare_note)
-
         ai_note = QLabel(
             "Ollama: например http://127.0.0.1:11434. Для OpenAI-compatible укажите сервер с /v1. "
-            "Обычные параметры AI и параметры сравнения CSV независимы, кроме провайдера, модели, URL и API key. "
-            "При ошибке модели интеллектуальный импорт безопасно остановится и сохранит уже обработанные строки."
+            "Если модель недоступна, приложение создаст простые резервные шаги локально."
         )
         ai_note.setWordWrap(True)
         ai_note.setObjectName("settingsNote")
@@ -258,19 +223,6 @@ class SettingsDialog(QDialog):
         root.addLayout(footer)
         self.setStyleSheet(DIALOG_STYLE)
 
-    def _apply_compare_mode_preset(self, _index: int) -> None:
-        presets = {
-            "exact": (30, 1, 1),
-            "balanced": (10, 3, 1),
-            "fast": (5, 5, 2),
-        }
-        preset = presets.get(str(self.compare_mode.currentData()))
-        if preset:
-            candidates, batch, parallel = preset
-            self.compare_candidates.setValue(candidates)
-            self.compare_batch_size.setValue(batch)
-            self.compare_parallelism.setValue(parallel)
-
     def _validate_and_accept(self) -> None:
         password = self.web_password.text()
         confirmation = self.web_password_confirm.text()
@@ -348,13 +300,6 @@ class SettingsDialog(QDialog):
             "base_url": self.base_url.text().strip(), "model": self.model.text().strip(),
             "api_key": self.api_key.text().strip(), "temperature": self.temp.value(),
             "timeout": self.timeout.value(), "thinking": self.thinking.isChecked(),
-            "compare_mode": self.compare_mode.currentData(),
-            "compare_candidates": self.compare_candidates.value(),
-            "compare_batch_size": self.compare_batch_size.value(),
-            "compare_parallelism": self.compare_parallelism.value(),
-            "compare_thinking": self.compare_thinking.isChecked(),
-            "compare_max_tokens": self.compare_max_tokens.value(),
-            "compare_timeout": self.compare_timeout.value(),
             "weekly_day": int(self.weekday.currentData()),
             "weekly_time": self.week_time.time().toString("HH:mm"),
             "daily_time": self.day_time.time().toString("HH:mm"),
@@ -1079,10 +1024,9 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             "Интеллектуальная загрузка",
-            f"Задач в CSV: {len(tasks)}.\n\nСначала локальный поиск отберёт наиболее похожие строки, "
-            "затем нейросеть сравнит их пакетами. Параметры точности, размера пакета и параллельности "
-            "задаются во вкладке «Нейросеть» → «Интеллектуальное сравнение CSV». В конец списка попадут "
-            "только задачи без найденного смыслового пересечения. Продолжить?",
+            f"Задач в CSV: {len(tasks)}.\n\nКаждая строка будет последовательно сравнена нейросетью "
+            "со всеми существующими общими задачами. В конец списка попадут только задачи без "
+            "смыслового пересечения. Процесс может занять длительное время. Продолжить?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
