@@ -21,18 +21,16 @@ class AIClient:
         self.timeout = int(settings.get("timeout", 180))
         self.temperature = float(settings.get("temperature", 0.25))
 
-    def chat_json(self, system_prompt: str, user_prompt: str, *, max_tokens: int | None = None,
-                  thinking: bool | None = None) -> dict[str, Any] | list[Any]:
+    def chat_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
         if not self.model:
             raise AIError("Не указана модель")
         if self.provider == "ollama":
-            raw = self._ollama(system_prompt, user_prompt, max_tokens=max_tokens, thinking=thinking)
+            raw = self._ollama(system_prompt, user_prompt)
         else:
-            raw = self._openai_compatible(system_prompt, user_prompt, max_tokens=max_tokens)
+            raw = self._openai_compatible(system_prompt, user_prompt)
         return self._parse_json(raw)
 
-    def _ollama(self, system_prompt: str, user_prompt: str, *, max_tokens: int | None = None,
-                thinking: bool | None = None) -> str:
+    def _ollama(self, system_prompt: str, user_prompt: str) -> str:
         url = self.base_url
         if not url.endswith("/api/chat"):
             url += "/api/chat"
@@ -48,12 +46,7 @@ class AIClient:
         }
         # Ollama's `think` field is supported by newer versions/models. If it is
         # ignored by an older version, the JSON-format constraint still applies.
-        if max_tokens is not None:
-            payload["options"]["num_predict"] = int(max_tokens)
-        if thinking is not None:
-            payload["think"] = bool(thinking)
-        else:
-            payload["think"] = bool(self.settings.get("thinking", False))
+        payload["think"] = bool(self.settings.get("thinking", False))
         try:
             response = requests.post(url, json=payload, timeout=self.timeout)
             if response.status_code >= 400:
@@ -71,7 +64,7 @@ class AIClient:
             raise AIError("Модель вернула пустой ответ")
         return str(content)
 
-    def _openai_compatible(self, system_prompt: str, user_prompt: str, *, max_tokens: int | None = None) -> str:
+    def _openai_compatible(self, system_prompt: str, user_prompt: str) -> str:
         url = self.base_url
         if not url.endswith("/chat/completions"):
             url += "/chat/completions" if url.endswith("/v1") else "/v1/chat/completions"
@@ -87,8 +80,6 @@ class AIClient:
             "temperature": self.temperature,
             "response_format": {"type": "json_object"},
         }
-        if max_tokens is not None:
-            payload["max_tokens"] = int(max_tokens)
         try:
             response = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
             if response.status_code >= 400:

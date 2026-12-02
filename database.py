@@ -41,12 +41,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "temperature": 0.25,
     "timeout": 180,
     "thinking": False,
-    "compare_mode": "balanced",
-    "compare_candidates": 10,
-    "compare_batch_size": 5,
-    "compare_parallelism": 2,
-    "compare_max_tokens": 384,
-    "compare_thinking": False,
     # Scheduler (local computer time)
     "weekly_day": 6,
     "weekly_time": "21:00",
