@@ -284,6 +284,26 @@ class PlannerCoreTests(unittest.TestCase):
         self.assertIn("model offline", result["ai_error"])
         self.assertEqual(len(db.global_tasks()), 1)
 
+    def test_daily_generation_only_uses_first_twelve_undecomposed_global_topics(self):
+        db = Database(Path(self.temp.name) / "daily-batch.sqlite3")
+        db.set_settings({"hours_per_day": 4.0, "daily_min_tasks": 24,
+                         "daily_steps_per_global": 2, "daily_global_batch": 12})
+        db.import_global_tasks([f"Global topic {i:02d}" for i in range(30)], replace=True)
+        planner = Planner(db)
+        fake = DecompositionTrackingAI()
+        planner._client = lambda: fake
+        result = planner.generate_daily(date(2026, 12, 2), progress=lambda _: None)
+        self.assertEqual(len(fake.decomposition_prompts), 12)
+        self.assertEqual(result["added"], 24)
+        parents = {str(x["global_task_id"]) for x in result["tasks"]}
+        self.assertEqual(len(parents), 12)
+        self.assertTrue(all(len([x for x in result["tasks"] if str(x["global_task_id"]) == parent]) == 2
+                            for parent in parents))
+        # A second run on the same day does not rescan the remaining global list.
+        again = planner.generate_daily(date(2026, 12, 2), progress=lambda _: None)
+        self.assertEqual(len(again["tasks"]), 24)
+        self.assertEqual(len(fake.decomposition_prompts), 12)
+
     def test_daily_ai_decomposes_each_global_task_into_multiple_linked_steps(self):
         db = Database(Path(self.temp.name) / "decomposition.sqlite3")
         db.set_settings({"daily_min_tasks": 6, "daily_steps_per_global": 2, "hours_per_day": 2.0})
