@@ -44,13 +44,18 @@ class SemanticImportFakeAI:
     def __init__(self):
         self.calls = []
 
-    def chat_json(self, system_prompt, user_prompt):
+    def chat_json(self, system_prompt, user_prompt, **kwargs):
         self.calls.append(user_prompt)
-        import re
-        candidate = user_prompt.split("Задача из CSV:\n", 1)[1].split("\n\nУже существующая", 1)[0].casefold()
-        existing = user_prompt.split("\n\nУже существующая", 1)[1].split(":\n", 1)[1].split("\n\nОпредели", 1)[0].casefold()
-        overlap = ("threading" in candidate and "threading" in existing)
-        return {"overlap": overlap, "reason": "same subject" if overlap else "different material"}
+        import json, re
+        match = re.search(r"(\[\{.*\}\])\s*$", user_prompt, re.S)
+        candidates = json.loads(match.group(1)) if match else []
+        candidate = user_prompt.split("Задача из CSV", 1)[1].split("\n\nСравни", 1)[0].casefold()
+        results = []
+        for item in candidates:
+            overlap = ("threading" in candidate and "threading" in item["text"].casefold())
+            results.append({"id": str(item["id"]), "overlap": overlap,
+                            "reason": "same subject" if overlap else "different material"})
+        return {"results": results}
 
 
 class DecompositionTrackingAI(FakeAI):
@@ -266,15 +271,16 @@ class PlannerCoreTests(unittest.TestCase):
         self.assertEqual(result["duplicates"], 1)
         self.assertEqual(result["remaining"], 0)
         self.assertEqual(rows[-1]["text"], "Практика Kubernetes networking")
-        self.assertEqual(len(fake.calls), 3)
-        self.assertTrue(any("общий список 2/2" in text for text in updates))
+        self.assertEqual(len(fake.calls), 2)
+        self.assertTrue(any("ПЕРЕСЕЧЕНИЕ" in text for text in updates))
+        self.assertTrue(any("ДОБАВЛЕНО в конец" in text for text in updates))
 
     def test_intelligent_import_stops_safely_if_model_fails(self):
         db = Database(Path(self.temp.name) / "intelligent-fail.sqlite3")
         db.import_global_tasks(["Existing topic"], replace=True)
         planner = Planner(db)
         class FailingAI:
-            def chat_json(self, system_prompt, user_prompt):
+            def chat_json(self, system_prompt, user_prompt, **kwargs):
                 raise RuntimeError("model offline")
         planner._client = lambda: FailingAI()
         result = planner.intelligent_import(["First new", "Second new"])

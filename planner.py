@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
@@ -311,84 +312,131 @@ class Planner:
         return result
 
     def intelligent_import(self, tasks: list[str], progress=None) -> dict[str, Any]:
-        """Append only CSV rows with no semantic overlap with any existing global row.
-
-        Each candidate is compared with existing rows one pair at a time through
-        the configured model. If the model fails, import stops safely; the rows
-        already accepted remain in the database and the rest can be retried.
-        """
+        """Append only semantically distinct CSV tasks using local ranking + batched AI checks."""
         incoming = [str(value).strip() for value in tasks if str(value).strip()]
         existing = self.db.global_tasks()
-        added = duplicates = processed = comparisons = 0
+        added = duplicates = processed = comparisons = requests_count = 0
         ai_error = None
         total = len(incoming)
-        system_prompt = """Ты проверяешь пересечение двух учебных задач. Сравнивай смысл, а не только слова.
-Считай overlap=true, если задачи по существу дублируют друг друга, одна уже покрывает содержание другой,
-или они описывают один и тот же конкретный учебный материал/навык. Если это разные, дополняющие друг друга
-разделы одной большой темы — overlap=false. Не считай одинаковое название широкой темы достаточным основанием:
-сравнивай именно конкретное содержание. Верни только JSON: {"overlap": true или false, "reason": "краткая причина"}."""
+        settings = self._settings()
+        mode = str(settings.get("compare_mode", "balanced"))
+        preset_candidates = {"precise": 30, "balanced": 10, "fast": 5}.get(mode, 10)
+        candidate_limit = max(1, min(100, int(settings.get("compare_candidates", preset_candidates))))
+        batch_size = max(1, min(20, int(settings.get("compare_batch_size", 5))))
+        parallelism = max(1, min(8, int(settings.get("compare_parallelism", 2))))
+        model = str(settings.get("model", "unknown"))
+        thinking = bool(settings.get("compare_thinking", settings.get("thinking", False)))
+        system_prompt = """Ты проверяешь смысловое пересечение учебных задач. Для каждой существующей задачи отдельно
+определи, дублирует ли её новая задача, покрывает ли она тот же конкретный материал или навык.
+Одинаковая широкая тема сама по себе не означает дубликат: разные подтемы одной темы — разные задачи.
+Верни строго JSON вида {"results":[{"id":число,"overlap":true|false,"reason":"краткая причина"}]}.
+Верни ровно по одному результату на каждый переданный ID, не пропускай ID."""
         try:
             client = self._client()
-            for incoming_index, candidate in enumerate(incoming, start=1):
-                matched = False
-                # Compare against the full current list, including earlier rows
-                # accepted from this same CSV.
-                for existing_index, row in enumerate(existing, start=1):
-                    if progress:
-                        progress(
-                            f"Интеллектуальный импорт: добавлено {added} · осталось {total - processed} · "
-                            f"общий список {existing_index}/{len(existing)} ↔ CSV {incoming_index}/{total}"
-                        )
-                    comparisons += 1
-                    result = client.chat_json(
-                        system_prompt,
-                        "Задача из CSV:\n" + candidate + "\n\nУже существующая общая задача "
-                        f"(позиция {existing_index}, ID {row['id']}):\n" + str(row['text'])
-                        + "\n\nОпредели, пересекается ли содержание этих задач.",
-                    )
-                    if not isinstance(result, dict) or "overlap" not in result:
-                        raise ValueError("Модель вернула некорректный ответ сравнения: отсутствует поле overlap")
-                    overlap_value = result.get("overlap")
-                    if isinstance(overlap_value, str):
-                        normalized_overlap = overlap_value.strip().casefold()
-                        if normalized_overlap in {"1", "true", "yes", "да"}:
-                            overlap_value = True
-                        elif normalized_overlap in {"0", "false", "no", "нет"}:
-                            overlap_value = False
-                        else:
-                            raise ValueError(f"Модель вернула неоднозначное значение overlap: {overlap_value!r}")
-                    elif isinstance(overlap_value, (int, float)) and overlap_value in (0, 1):
-                        overlap_value = bool(overlap_value)
-                    elif not isinstance(overlap_value, bool):
-                        raise ValueError("Модель вернула некорректное значение overlap")
-                    if overlap_value:
-                        matched = True
-                        duplicates += 1
-                        break
-                if not matched:
-                    inserted = self.db.import_global_tasks([candidate], replace=False)
-                    if inserted:
-                        added += inserted
-                        # The new row participates in comparison for later CSV rows.
-                        existing = self.db.global_tasks()
+
+            def rank_rows(candidate: str, rows: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
+                ranked = [(local_similarity(candidate, str(row["text"])), row) for row in rows]
+                ranked.sort(key=lambda pair: pair[0], reverse=True)
+                return ranked[:candidate_limit]
+
+            def compare_batch(candidate: str, batch: list[tuple[float, dict[str, Any]]], csv_index: int, batch_index: int):
+                payload = [{"id": str(row["id"]), "text": str(row["text"]), "local_similarity": round(score, 3)}
+                           for score, row in batch]
+                prompt = (
+                    f"Задача из CSV (строка {csv_index}/{total}):\n{candidate}\n\n"
+                    "Сравни её со всеми кандидатами ниже. local_similarity — только подсказка, не решение.\n"
+                    + __import__("json").dumps(payload, ensure_ascii=False)
+                )
+                answer = client.chat_json(system_prompt, prompt,
+                                           max_tokens=int(settings.get("compare_max_tokens", 384)),
+                                           thinking=thinking)
+                if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
+                    # Compatibility with older/simple model response format for a one-item batch.
+                    if len(batch) == 1 and isinstance(answer, dict) and "overlap" in answer:
+                        result_rows = [{"id": str(batch[0][1]["id"]), "overlap": answer["overlap"],
+                                        "reason": answer.get("reason", "") }]
                     else:
-                        duplicates += 1
+                        raise ValueError("Модель вернула некорректный пакет: отсутствует массив results")
+                else:
+                    result_rows = answer["results"]
+                expected = {str(row["id"]) for _, row in batch}
+                normalized = []
+                for item in result_rows:
+                    if not isinstance(item, dict) or str(item.get("id", "")) not in expected:
+                        continue
+                    value = item.get("overlap")
+                    if isinstance(value, str):
+                        value = value.strip().casefold() in {"1", "true", "yes", "да"}
+                    elif isinstance(value, (int, float)) and value in (0, 1):
+                        value = bool(value)
+                    if not isinstance(value, bool):
+                        raise ValueError(f"Некорректное overlap для ID {item.get('id')}")
+                    score_by_id = {str(row["id"]): score for score, row in batch}
+                    normalized.append({"id": str(item["id"]), "overlap": value,
+                                       "local_similarity": score_by_id.get(str(item["id"]), 0.0),
+                                       "reason": str(item.get("reason", ""))[:240]})
+                if len(normalized) != len(expected):
+                    raise ValueError("Модель вернула не все результаты сравнения пакета")
+                return normalized
+
+            for incoming_index, candidate in enumerate(incoming, start=1):
+                ranked = rank_rows(candidate, existing)
+                if not ranked:
+                    inserted = self.db.import_global_tasks([candidate], replace=False)
+                    added += inserted
+                    processed += 1
+                    if inserted:
+                        existing = self.db.global_tasks()
+                    if progress:
+                        progress(f"AI-сравнение {incoming_index}/{total}: нет существующих задач · добавлено {added} · осталось {total-processed}")
+                    continue
+                # Exact/high-confidence lexical duplicates can be skipped without a model call.
+                exact = next(((score, row) for score, row in ranked if score >= 0.985), None)
+                if exact:
+                    duplicates += 1
+                    processed += 1
+                    if progress:
+                        progress(f"CSV {incoming_index}/{total}: локальное совпадение {exact[0]:.0%} с ID {exact[1]['id']} · AI не требуется · добавлено {added} · осталось {total-processed}")
+                    continue
+                batches = [ranked[i:i + batch_size] for i in range(0, len(ranked), batch_size)]
+                if progress:
+                    progress(f"CSV {incoming_index}/{total} · режим {mode} · модель {model} · кандидатов {len(ranked)} · пакетов {len(batches)} · параллельно {parallelism} · thinking {'ON' if thinking else 'OFF'} · добавлено {added} · осталось {total-processed}")
+                batch_results = []
+                with ThreadPoolExecutor(max_workers=parallelism) as pool:
+                    futures = {pool.submit(compare_batch, candidate, batch, incoming_index, idx): (idx, batch)
+                               for idx, batch in enumerate(batches, start=1)}
+                    for future in as_completed(futures):
+                        idx, batch = futures[future]
+                        result_rows = future.result()
+                        requests_count += 1
+                        comparisons += len(batch)
+                        batch_results.extend(result_rows)
+                        if progress:
+                            detail = " | ".join(
+                                f"ID {item['id']} (локально {item.get('local_similarity', 0):.0%}): {'ПЕРЕСЕЧЕНИЕ' if item['overlap'] else 'различается'}"
+                                + (f" — {item['reason']}" if item['reason'] else "") for item in result_rows
+                            )
+                            progress(f"CSV {incoming_index}/{total} · AI-пакет {idx}/{len(batches)} · {detail}")
+                matched = next((item for item in batch_results if item["overlap"]), None)
+                if matched:
+                    duplicates += 1
+                    decision = f"ПРОПУСК: пересечение с ID {matched['id']} ({matched['reason']})"
+                else:
+                    inserted = self.db.import_global_tasks([candidate], replace=False)
+                    added += inserted
+                    if inserted:
+                        existing = self.db.global_tasks()
+                    decision = "ДОБАВЛЕНО в конец общего списка: AI не нашёл пересечений"
                 processed += 1
                 if progress:
-                    progress(
-                        f"Интеллектуальный импорт: добавлено {added} · осталось {total - processed} · "
-                        f"обработано {processed}/{total}"
-                    )
+                    progress(f"CSV {incoming_index}/{total} · {decision} · добавлено {added} · пропущено {duplicates} · осталось {total-processed} · запросов {requests_count} · сравнений {comparisons}")
         except Exception as exc:
             ai_error = str(exc)
-        return {
-            "added": added,
-            "duplicates": duplicates,
-            "processed": processed,
-            "remaining": total - processed,
-            "comparisons": comparisons,
-            "ai_error": ai_error,
-        }
+        return {"added": added, "duplicates": duplicates, "processed": processed,
+                "remaining": total - processed, "comparisons": comparisons,
+                "requests": requests_count, "ai_error": ai_error,
+                "settings": {"mode": mode, "candidates": candidate_limit, "batch_size": batch_size,
+                             "parallelism": parallelism, "thinking": thinking, "max_tokens": int(settings.get("compare_max_tokens", 384))}}
 
     def refresh_global_coverage(self) -> dict[str, Any]:
         self.db.refresh_child_coverage()

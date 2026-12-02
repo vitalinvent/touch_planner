@@ -122,18 +122,40 @@ class SettingsDialog(QDialog):
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.temp = self._double(settings, "temperature", 0, 2, 0.05, 0.25)
         self.timeout = self._spin(settings, "timeout", 20, 900, 180)
-        self.thinking = QCheckBox("Включить thinking")
+        self.thinking = QCheckBox("Включить thinking для обычных AI-задач")
         self.thinking.setChecked(bool(settings.get("thinking", False)))
+        self.compare_mode = QComboBox()
+        self.compare_mode.addItem("Точный", "precise")
+        self.compare_mode.addItem("Сбалансированный", "balanced")
+        self.compare_mode.addItem("Быстрый", "fast")
+        self.compare_mode.setCurrentIndex(max(0, self.compare_mode.findData(settings.get("compare_mode", "balanced"))))
+        self.compare_candidates = self._spin(settings, "compare_candidates", 1, 100, 10)
+        self.compare_batch = self._spin(settings, "compare_batch_size", 1, 20, 5)
+        self.compare_parallel = self._spin(settings, "compare_parallelism", 1, 8, 2)
+        self.compare_tokens = self._spin(settings, "compare_max_tokens", 128, 4096, 384)
+        self.compare_thinking = QCheckBox("Thinking при сравнении задач")
+        self.compare_thinking.setChecked(bool(settings.get("compare_thinking", False)))
+        self.compare_mode.currentIndexChanged.connect(self._apply_compare_preset)
         for label, control in [
             ("Провайдер", self.provider), ("Base URL", self.base_url),
             ("Модель", self.model), ("API key", self.api_key),
             ("Temperature", self.temp), ("Тайм-аут, сек.", self.timeout),
             ("Режим рассуждения", self.thinking),
+            ("Режим сравнения CSV", self.compare_mode),
+            ("Локальных кандидатов для AI", self.compare_candidates),
+            ("Кандидатов в одном запросе", self.compare_batch),
+            ("Параллельных запросов", self.compare_parallel),
+            ("Максимум токенов ответа сравнения", self.compare_tokens),
+            ("Thinking для сравнения", self.compare_thinking),
         ]:
             ai_form.addRow(label, control)
         ai_note = QLabel(
-            "Ollama: например http://127.0.0.1:11434. Для OpenAI-compatible укажите сервер с /v1. "
-            "Если модель недоступна, приложение создаст простые резервные шаги локально."
+            "Сначала локально ранжируются все задачи, затем AI проверяет наиболее похожие. "
+            "Точный: до 30 кандидатов; сбалансированный: до 10; быстрый: до 5. "
+            "Пакет — сколько существующих задач модель сравнивает за один запрос; "
+            "параллельность ускоряет проверку пакетов. Для Qwen3 обычно быстрее выключить Thinking. "
+            "Прогресс, параметры запроса и краткие ответы модели отображаются в нижней строке "
+            "и полном tooltip, а подробные события записываются в logs/events.log."
         )
         ai_note.setWordWrap(True)
         ai_note.setObjectName("settingsNote")
@@ -248,6 +270,16 @@ class SettingsDialog(QDialog):
         scroll.setWidget(page)
         return scroll
 
+    def _apply_compare_preset(self, *_args: Any) -> None:
+        mode = self.compare_mode.currentData()
+        presets = {"precise": (30, 3, 1, 768), "balanced": (10, 5, 2, 384), "fast": (5, 8, 4, 256)}
+        values = presets.get(mode)
+        if values:
+            self.compare_candidates.setValue(values[0])
+            self.compare_batch.setValue(values[1])
+            self.compare_parallel.setValue(values[2])
+            self.compare_tokens.setValue(values[3])
+
     def _confirm_clear_all(self) -> None:
         answer = QMessageBox.question(
             self,
@@ -300,6 +332,12 @@ class SettingsDialog(QDialog):
             "base_url": self.base_url.text().strip(), "model": self.model.text().strip(),
             "api_key": self.api_key.text().strip(), "temperature": self.temp.value(),
             "timeout": self.timeout.value(), "thinking": self.thinking.isChecked(),
+            "compare_mode": self.compare_mode.currentData(),
+            "compare_candidates": self.compare_candidates.value(),
+            "compare_batch_size": self.compare_batch.value(),
+            "compare_parallelism": self.compare_parallel.value(),
+            "compare_max_tokens": self.compare_tokens.value(),
+            "compare_thinking": self.compare_thinking.isChecked(),
             "weekly_day": int(self.weekday.currentData()),
             "weekly_time": self.week_time.time().toString("HH:mm"),
             "daily_time": self.day_time.time().toString("HH:mm"),
@@ -904,7 +942,12 @@ class MainWindow(QMainWindow):
         if self._running_jobs or not self.operation_lock.acquire(blocking=False):
             return
         self._running_jobs = True
-        log_event("background job started", label=label)
+        current_settings = self.db.get_settings() if label == "Интеллектуальная загрузка CSV" else {}
+        safe_compare_settings = {key: current_settings.get(key) for key in (
+            "compare_mode", "compare_candidates", "compare_batch_size", "compare_parallelism",
+            "compare_max_tokens", "compare_thinking", "model", "provider", "timeout"
+        )} if current_settings else None
+        log_event("background job started", label=label, comparison_settings=safe_compare_settings)
         self.penalty_footer.set_status(label + "…")
         worker = JobWorker(func, with_progress=with_progress)
         self.worker = worker
@@ -913,11 +956,17 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._job_failed)
         worker.start()
 
+    def _show_job_progress(self, text: str) -> None:
+        self.penalty_footer.set_status(text)
+        if "CSV " in text or "AI-пакет" in text or "ПЕРЕСЕЧЕНИЕ" in text or "ДОБАВЛЕНО" in text:
+            log_event("AI comparison progress", detail=text)
+
     def _job_done(self, label: str, result: Any, refresh: bool) -> None:
         self._running_jobs = False
         if self.operation_lock.locked():
             self.operation_lock.release()
-        log_event("background job completed", label=label)
+        log_event("background job completed", label=label,
+                  result=(result if label == "Интеллектуальная загрузка CSV" else None))
         if refresh:
             self.refresh()
         if isinstance(result, dict) and result.get("ai_error"):
@@ -930,7 +979,9 @@ class MainWindow(QMainWindow):
                 f"Добавлено: {result.get('added', 0)}\n"
                 f"Пропущено по смысловому пересечению: {result.get('duplicates', 0)}\n"
                 f"Сравнений выполнено: {result.get('comparisons', 0)}\n"
-                f"Обработано: {result.get('processed', 0)}; осталось: {result.get('remaining', 0)}"
+                f"AI-запросов: {result.get('requests', 0)}\n"
+                f"Обработано: {result.get('processed', 0)}; осталось: {result.get('remaining', 0)}\n"
+                f"Настройки: {result.get('settings', {})}"
             )
             if result.get("ai_error"):
                 summary += "\n\nОстановлено из-за ошибки нейросети: " + str(result["ai_error"])
