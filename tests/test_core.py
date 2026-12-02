@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -37,6 +38,29 @@ class FakeAI:
         if 'Ты выполняешь смысловое сопоставление' in system_prompt:
             return {"repeated_ids": [], "ready": []}
         return {}
+
+
+class SemanticImportFakeAI:
+    def __init__(self):
+        self.calls = []
+
+    def chat_json(self, system_prompt, user_prompt):
+        self.calls.append(user_prompt)
+        import re
+        candidate = user_prompt.split("Задача из CSV:\n", 1)[1].split("\n\nУже существующая", 1)[0].casefold()
+        existing = user_prompt.split("\n\nУже существующая", 1)[1].split(":\n", 1)[1].split("\n\nОпредели", 1)[0].casefold()
+        overlap = ("threading" in candidate and "threading" in existing)
+        return {"overlap": overlap, "reason": "same subject" if overlap else "different material"}
+
+
+class DecompositionTrackingAI(FakeAI):
+    def __init__(self):
+        self.decomposition_prompts = []
+
+    def chat_json(self, system_prompt, user_prompt):
+        if 'Ты декомпозируешь ОДНУ глобальную учебную задачу' in system_prompt:
+            self.decomposition_prompts.append(user_prompt)
+        return super().chat_json(system_prompt, user_prompt)
 
 
 class PlannerCoreTests(unittest.TestCase):
@@ -225,6 +249,73 @@ class PlannerCoreTests(unittest.TestCase):
         result = self.planner.refresh_global_coverage()
         self.assertTrue(result.get("ai_disabled"))
         self.assertIsNone(result["ai_error"])
+
+    def test_intelligent_import_adds_only_semantically_distinct_rows_and_reports_progress(self):
+        db = Database(Path(self.temp.name) / "intelligent.sqlite3")
+        db.import_global_tasks(["Python threading and concurrency", "Docker containers"], replace=True)
+        planner = Planner(db)
+        fake = SemanticImportFakeAI()
+        planner._client = lambda: fake
+        updates = []
+        result = planner.intelligent_import(
+            ["Разобрать Python threading", "Практика Kubernetes networking"],
+            progress=updates.append,
+        )
+        rows = db.global_tasks()
+        self.assertEqual(result["added"], 1)
+        self.assertEqual(result["duplicates"], 1)
+        self.assertEqual(result["remaining"], 0)
+        self.assertEqual(rows[-1]["text"], "Практика Kubernetes networking")
+        self.assertEqual(len(fake.calls), 3)
+        self.assertTrue(any("общий список 2/2" in text for text in updates))
+
+    def test_intelligent_import_stops_safely_if_model_fails(self):
+        db = Database(Path(self.temp.name) / "intelligent-fail.sqlite3")
+        db.import_global_tasks(["Existing topic"], replace=True)
+        planner = Planner(db)
+        class FailingAI:
+            def chat_json(self, system_prompt, user_prompt):
+                raise RuntimeError("model offline")
+        planner._client = lambda: FailingAI()
+        result = planner.intelligent_import(["First new", "Second new"])
+        self.assertEqual(result["added"], 0)
+        self.assertEqual(result["processed"], 0)
+        self.assertEqual(result["remaining"], 2)
+        self.assertIn("model offline", result["ai_error"])
+        self.assertEqual(len(db.global_tasks()), 1)
+
+    def test_daily_ai_decomposes_each_global_task_into_multiple_linked_steps(self):
+        db = Database(Path(self.temp.name) / "decomposition.sqlite3")
+        db.set_settings({"daily_min_tasks": 6, "daily_steps_per_global": 2, "hours_per_day": 2.0})
+        db.import_global_tasks(["Python threading", "Docker images", "Kubernetes services"], replace=True)
+        planner = Planner(db)
+        fake = DecompositionTrackingAI()
+        planner._client = lambda: fake
+        day = date(2026, 12, 2)
+        daily = planner.generate_daily(day)
+        counts = Counter(str(item["global_task_id"]) for item in daily["tasks"])
+        self.assertEqual(len(fake.decomposition_prompts), 3)
+        self.assertEqual(len(daily["tasks"]), 6)
+        self.assertEqual(sorted(counts.values()), [2, 2, 2])
+        self.assertTrue(all(item["global_task_id"] for item in daily["tasks"]))
+        self.assertTrue(all("Прочитать и разобрать ключевые понятия" in item["text"] or
+                            "Выполнить маленький практический пример" in item["text"]
+                            for item in daily["tasks"]))
+
+    def test_clear_all_learning_data_removes_all_lists_but_preserves_settings(self):
+        self.db.set_settings({"hours_per_day": 3.5})
+        today = date.today().isoformat()
+        self.db.ensure_daily_plan_row(today)
+        self.db.append_daily_tasks(today, [{"text": "unfinished", "estimated_hours": 0.1}])
+        self.db.add_or_refresh_penalty("unfinished", 1, today)
+        self.db.clear_all_learning_data()
+        self.assertEqual(self.db.global_tasks(), [])
+        self.assertIsNone(self.db.daily_plan(today))
+        self.assertEqual(self.db.penalty_tasks(include_ready=True), [])
+        self.assertEqual(self.db.get_settings()["hours_per_day"], 3.5)
+        with self.db.connection() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM weekly_plans").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM daily_tasks").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

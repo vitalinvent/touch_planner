@@ -143,7 +143,7 @@ class Planner:
             daily_loads[slot] += per_item
         return result
 
-    def generate_daily(self, target_day: date, force: bool = False) -> dict[str, Any]:
+    def generate_daily(self, target_day: date, force: bool = False, progress=None) -> dict[str, Any]:
         """Append AI-decomposed children to the daily plan without replacing marks."""
         day_key = target_day.isoformat()
         settings = self._settings()
@@ -185,9 +185,14 @@ class Planner:
         needed = max(0, minimum - len(current_tasks))
 
         # Query the model once per global topic, not with a large undifferentiated batch.
-        for parent in global_tasks:
+        for parent_index, parent in enumerate(global_tasks, start=1):
             if len(generated) >= needed or available_hours - sum(x["estimated_hours"] for x in generated) <= 0.001:
                 break
+            if progress:
+                progress(
+                    f"Декомпозиция дня: добавлено {len(generated)}/{needed} · "
+                    f"глобальная тема {parent_index}/{len(global_tasks)}"
+                )
             parent_generated_before = len(generated)
             prior_children = self.db.global_child_materials(str(parent["id"]))
             prior_texts = [x["text"] for x in prior_children]
@@ -261,6 +266,11 @@ class Planner:
                     estimate = min(per_step_budget, free)
                     generated.append({"global_task_id": str(parent["id"]), "text": text, "estimated_hours": estimate})
                     created_for_parent += 1
+            if progress:
+                progress(
+                    f"Декомпозиция дня: добавлено {len(generated)}/{needed} · "
+                    f"завершена тема {parent_index}/{len(global_tasks)}"
+                )
 
         if generated:
             self.db.append_daily_tasks(day_key, generated)
@@ -299,6 +309,86 @@ class Planner:
             })
             used += hours
         return result
+
+    def intelligent_import(self, tasks: list[str], progress=None) -> dict[str, Any]:
+        """Append only CSV rows with no semantic overlap with any existing global row.
+
+        Each candidate is compared with existing rows one pair at a time through
+        the configured model. If the model fails, import stops safely; the rows
+        already accepted remain in the database and the rest can be retried.
+        """
+        incoming = [str(value).strip() for value in tasks if str(value).strip()]
+        existing = self.db.global_tasks()
+        added = duplicates = processed = comparisons = 0
+        ai_error = None
+        total = len(incoming)
+        system_prompt = """Ты проверяешь пересечение двух учебных задач. Сравнивай смысл, а не только слова.
+Считай overlap=true, если задачи по существу дублируют друг друга, одна уже покрывает содержание другой,
+или они описывают один и тот же конкретный учебный материал/навык. Если это разные, дополняющие друг друга
+разделы одной большой темы — overlap=false. Не считай одинаковое название широкой темы достаточным основанием:
+сравнивай именно конкретное содержание. Верни только JSON: {"overlap": true или false, "reason": "краткая причина"}."""
+        try:
+            client = self._client()
+            for incoming_index, candidate in enumerate(incoming, start=1):
+                matched = False
+                # Compare against the full current list, including earlier rows
+                # accepted from this same CSV.
+                for existing_index, row in enumerate(existing, start=1):
+                    if progress:
+                        progress(
+                            f"Интеллектуальный импорт: добавлено {added} · осталось {total - processed} · "
+                            f"общий список {existing_index}/{len(existing)} ↔ CSV {incoming_index}/{total}"
+                        )
+                    comparisons += 1
+                    result = client.chat_json(
+                        system_prompt,
+                        "Задача из CSV:\n" + candidate + "\n\nУже существующая общая задача "
+                        f"(позиция {existing_index}, ID {row['id']}):\n" + str(row['text'])
+                        + "\n\nОпредели, пересекается ли содержание этих задач.",
+                    )
+                    if not isinstance(result, dict) or "overlap" not in result:
+                        raise ValueError("Модель вернула некорректный ответ сравнения: отсутствует поле overlap")
+                    overlap_value = result.get("overlap")
+                    if isinstance(overlap_value, str):
+                        normalized_overlap = overlap_value.strip().casefold()
+                        if normalized_overlap in {"1", "true", "yes", "да"}:
+                            overlap_value = True
+                        elif normalized_overlap in {"0", "false", "no", "нет"}:
+                            overlap_value = False
+                        else:
+                            raise ValueError(f"Модель вернула неоднозначное значение overlap: {overlap_value!r}")
+                    elif isinstance(overlap_value, (int, float)) and overlap_value in (0, 1):
+                        overlap_value = bool(overlap_value)
+                    elif not isinstance(overlap_value, bool):
+                        raise ValueError("Модель вернула некорректное значение overlap")
+                    if overlap_value:
+                        matched = True
+                        duplicates += 1
+                        break
+                if not matched:
+                    inserted = self.db.import_global_tasks([candidate], replace=False)
+                    if inserted:
+                        added += inserted
+                        # The new row participates in comparison for later CSV rows.
+                        existing = self.db.global_tasks()
+                    else:
+                        duplicates += 1
+                processed += 1
+                if progress:
+                    progress(
+                        f"Интеллектуальный импорт: добавлено {added} · осталось {total - processed} · "
+                        f"обработано {processed}/{total}"
+                    )
+        except Exception as exc:
+            ai_error = str(exc)
+        return {
+            "added": added,
+            "duplicates": duplicates,
+            "processed": processed,
+            "remaining": total - processed,
+            "comparisons": comparisons,
+            "ai_error": ai_error,
+        }
 
     def refresh_global_coverage(self) -> dict[str, Any]:
         self.db.refresh_child_coverage()

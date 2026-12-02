@@ -235,6 +235,20 @@ class Database:
                     (key, json.dumps(value, ensure_ascii=False)),
                 )
 
+    def clear_all_learning_data(self) -> None:
+        """Clear global, weekly, daily and penalty records while preserving settings."""
+        with self.connection() as con:
+            # Delete children explicitly as a safeguard for databases created by
+            # earlier versions that may not have had all FK cascade constraints.
+            con.execute("DELETE FROM daily_tasks")
+            con.execute("DELETE FROM daily_plans")
+            con.execute("DELETE FROM weekly_tasks")
+            con.execute("DELETE FROM weekly_plans")
+            con.execute("DELETE FROM penalty_tasks")
+            con.execute("DELETE FROM global_tasks")
+            for key in ("last_weekly_run", "last_daily_run", "last_penalty_run"):
+                con.execute("DELETE FROM settings WHERE key=?", (key,))
+
     # Global plan ----------------------------------------------------------
     def import_global_tasks(self, tasks: Iterable[str], replace: bool = False) -> int:
         clean = [str(x).strip() for x in tasks if str(x).strip()]

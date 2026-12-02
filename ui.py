@@ -31,14 +31,17 @@ DB_PATH = Path(os.environ.get("TOUCH_PLANNER_DB", str(APP_DIR / "data" / "planne
 class JobWorker(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
+    progress = Signal(str)
 
-    def __init__(self, func: Callable[[], Any]):
+    def __init__(self, func: Callable[..., Any], with_progress: bool = False):
         super().__init__()
         self.func = func
+        self.with_progress = with_progress
 
     def run(self) -> None:
         try:
-            self.succeeded.emit(self.func())
+            result = self.func(self.progress.emit) if self.with_progress else self.func()
+            self.succeeded.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -48,6 +51,7 @@ class SettingsDialog(QDialog):
 
     def __init__(self, settings: dict[str, Any], parent: QWidget | None = None):
         super().__init__(parent)
+        self.clear_all_requested = False
         self.setWindowTitle("Настройки")
         self.setMinimumSize(720, 520)
         root = QVBoxLayout(self)
@@ -88,7 +92,7 @@ class SettingsDialog(QDialog):
             ("Высота верхних кнопок, px", self.top_height),
             ("Высота строк общего списка, px", self.global_item_height),
             ("Высота строк дневного списка, px", self.daily_item_height),
-            ("Высота блока штрафа, px", self.penalty_height),
+            ("Высота нижней информационной строки, px", self.penalty_height),
             ("Строка перед текстом поиска Google", self.search_prefix),
         ]
         for label, control in fields:
@@ -183,6 +187,28 @@ class SettingsDialog(QDialog):
         web_form.addRow(web_note)
         tabs.addTab(self._scroll_page(web_page), "Веб-доступ")
 
+        data_page = QWidget()
+        data_form = QVBoxLayout(data_page)
+        data_form.setSpacing(14)
+        data_note = QLabel(
+            "Очистка удалит весь глобальный план, недельные и дневные планы, историю "
+            "выполнения и штрафные задачи. Настройки подключения и интерфейса сохранятся."
+        )
+        data_note.setWordWrap(True)
+        data_note.setObjectName("settingsNote")
+        data_form.addWidget(data_note)
+        self.clear_data_button = QPushButton("ОЧИСТИТЬ ВСЕ СПИСКИ И ПРОГРЕСС")
+        self.clear_data_button.setMinimumHeight(68)
+        self.clear_data_button.setStyleSheet(
+            "QPushButton { background:#794c43; border:2px solid #a66b5c; color:#fff1ed; "
+            "font-weight:700; border-radius:8px; padding:8px; } "
+            "QPushButton:pressed { background:#985e50; }"
+        )
+        self.clear_data_button.clicked.connect(self._confirm_clear_all)
+        data_form.addWidget(self.clear_data_button)
+        data_form.addStretch(1)
+        tabs.addTab(self._scroll_page(data_page), "Данные")
+
         footer = QHBoxLayout()
         footer.setSpacing(12)
         self.cancel_button = QPushButton("ОТМЕНА")
@@ -221,6 +247,20 @@ class SettingsDialog(QDialog):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(page)
         return scroll
+
+    def _confirm_clear_all(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Подтверждение очистки",
+            "Удалить ВСЕ глобальные задачи, недельные и дневные планы, историю выполнения "
+            "и штрафные задачи? Это действие нельзя отменить.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.clear_all_requested = True
+            self.clear_data_button.setText("ОЧИСТКА БУДЕТ ВЫПОЛНЕНА ПРИ СОХРАНЕНИИ")
+            self.clear_data_button.setEnabled(False)
 
     @staticmethod
     def _spin(settings: dict[str, Any], key: str, minimum: int, maximum: int, default: int) -> QSpinBox:
@@ -599,34 +639,32 @@ class DailyPlanView(QFrame):
 
 
 class PenaltyFooter(QFrame):
+    """Single-line status area: penalty summary when idle, operation progress while busy."""
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("penaltyFooter")
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 4, 8, 4)
-        root.setSpacing(2)
-        self.task = QLabel("—")
-        self.task.setWordWrap(True)
+        root = QHBoxLayout(self)
+        root.setContentsMargins(8, 3, 8, 3)
+        self.task = QLabel("Штрафных задач нет · готово")
+        self.task.setWordWrap(False)
         self.task.setObjectName("penaltyText")
+        self.task.setMinimumWidth(0)
+        self.task.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         root.addWidget(self.task, 1)
-        bottom = QHBoxLayout()
-        bottom.addStretch(1)
-        self.amount = QLabel("ШТРАФ  0")
-        self.amount.setObjectName("penaltyAmount")
-        bottom.addWidget(self.amount)
-        root.addLayout(bottom)
 
     def set_penalty(self, item: dict[str, Any] | None, font_size: int) -> None:
         if item:
-            self.task.setText(str(item["text"]))
-            self.task.setToolTip(str(item["text"]))
-            self.amount.setText(f"ШТРАФ  ×{int(item['not_completed_count'])}")
+            text = f"{item['text']} · штраф ×{int(item['not_completed_count'])}"
         else:
-            self.task.setText("Нет повторяющихся невыполненных задач")
-            self.task.setToolTip("")
-            self.amount.setText("ШТРАФ  0")
+            text = "Штрафных задач нет · готово"
+        self.task.setText(text)
+        self.task.setToolTip(text)
         self.task.setFont(QFont("Sans Serif", max(10, int(font_size * 0.7))))
-        self.amount.setFont(QFont("Sans Serif", max(12, int(font_size * 0.8)), QFont.Weight.Bold))
+
+    def set_status(self, text: str) -> None:
+        self.task.setText(str(text))
+        self.task.setToolTip(str(text))
 
 
 class MainWindow(QMainWindow):
@@ -672,17 +710,20 @@ class MainWindow(QMainWindow):
         self.daily_view = DailyPlanView()
         self.penalty_footer = PenaltyFooter()
         daily_layout.addWidget(self.daily_view, 1)
-        daily_layout.addWidget(self.penalty_footer, 0)
         self.search_view = DailyPlanView()
         self.stack.addWidget(self.global_view)
         self.stack.addWidget(daily_page)
         self.stack.addWidget(self.search_view)
         root.addWidget(self.stack, 1)
+        root.addWidget(self.penalty_footer, 0)
 
         self.csv_btn.setText("ЗАГРУЗКА ▾")
         self.csv_menu = QMenu(self.csv_btn)
         self.csv_menu.addAction("Загрузить CSV: заменить / добавить", self.import_csv)
         self.csv_menu.addAction("Загрузить обновлённый список: вставить подпункты", self.import_updated_csv)
+        self.csv_menu.addAction("Интеллектуальная загрузка: только непересекающиеся задачи", self.import_intelligent_csv)
+        self.csv_menu.addSeparator()
+        self.csv_menu.addAction("Выгрузить общий список в CSV…", self.export_global_csv)
         self.csv_btn.setMenu(self.csv_menu)
         self.global_btn.clicked.connect(self.show_global_view)
         self.daily_btn.clicked.connect(self.show_daily_view)
@@ -853,15 +894,21 @@ class MainWindow(QMainWindow):
         minimum = int(self.db.get_settings().get("daily_min_tasks", 24))
         if current and len(current.get("tasks", [])) >= minimum:
             return
-        self._start_job("Заполнение дневного списка…", lambda: self.planner.generate_daily(today, force=False))
+        self._start_job(
+            "Заполнение дневного списка…",
+            lambda report: self.planner.generate_daily(today, force=False, progress=report),
+            with_progress=True,
+        )
 
-    def _start_job(self, label: str, func: Callable[[], Any], refresh: bool = True) -> None:
+    def _start_job(self, label: str, func: Callable[..., Any], refresh: bool = True, with_progress: bool = False) -> None:
         if self._running_jobs or not self.operation_lock.acquire(blocking=False):
             return
         self._running_jobs = True
         log_event("background job started", label=label)
-        worker = JobWorker(func)
+        self.penalty_footer.set_status(label + "…")
+        worker = JobWorker(func, with_progress=with_progress)
         self.worker = worker
+        worker.progress.connect(self.penalty_footer.set_status)
         worker.succeeded.connect(lambda result: self._job_done(label, result, refresh))
         worker.failed.connect(self._job_failed)
         worker.start()
@@ -874,15 +921,29 @@ class MainWindow(QMainWindow):
         if refresh:
             self.refresh()
         if isinstance(result, dict) and result.get("ai_error"):
-            self.daily_btn.setToolTip("AI недоступен/частично ответил; использован резервный режим: " + str(result["ai_error"]))
+            self.daily_btn.setToolTip("AI недоступен/частично ответил: " + str(result["ai_error"]))
+            self.penalty_footer.set_status(f"{label} · ошибка AI: {result['ai_error']}")
         else:
             self.daily_btn.setToolTip(label)
+        if label == "Интеллектуальная загрузка CSV":
+            summary = (
+                f"Добавлено: {result.get('added', 0)}\n"
+                f"Пропущено по смысловому пересечению: {result.get('duplicates', 0)}\n"
+                f"Сравнений выполнено: {result.get('comparisons', 0)}\n"
+                f"Обработано: {result.get('processed', 0)}; осталось: {result.get('remaining', 0)}"
+            )
+            if result.get("ai_error"):
+                summary += "\n\nОстановлено из-за ошибки нейросети: " + str(result["ai_error"])
+            QMessageBox.information(self, "Интеллектуальный импорт", summary)
+            if result.get("added"):
+                self.ensure_initial_plans()
 
     def _job_failed(self, error: str) -> None:
         self._running_jobs = False
         if self.operation_lock.locked():
             self.operation_lock.release()
         log_event("background job failed", error=error)
+        self.refresh()
         QMessageBox.warning(self, "Ошибка", error)
 
     def ensure_initial_plans(self) -> None:
@@ -897,12 +958,19 @@ class MainWindow(QMainWindow):
         if not (need_week or need_day):
             return
 
-        def run() -> dict[str, Any]:
-            weekly = self.planner.generate_weekly(monday, force=False) if need_week else None
-            daily = self.planner.generate_daily(today, force=False) if need_day else existing_day
+        def run(report) -> dict[str, Any]:
+            if need_week:
+                report("Подготовка недельного плана…")
+                weekly = self.planner.generate_weekly(monday, force=False)
+            else:
+                weekly = None
+            if need_day:
+                daily = self.planner.generate_daily(today, force=False, progress=report)
+            else:
+                daily = existing_day
             return {"weekly": weekly, "daily": daily,
                     "ai_error": (daily or {}).get("ai_error") or (weekly or {}).get("ai_error")}
-        self._start_job("Подготовка планов…", run)
+        self._start_job("Подготовка планов…", run, with_progress=True)
 
     def import_csv(self) -> None:
         if self._running_jobs:
@@ -935,6 +1003,70 @@ class MainWindow(QMainWindow):
         self.show_global_view()
         QMessageBox.information(self, "Импорт завершён", f"Добавлено задач: {added}")
         self.ensure_initial_plans()
+
+    def import_intelligent_csv(self) -> None:
+        if self._running_jobs:
+            QMessageBox.information(self, "Планировщик", "Дождитесь завершения текущей фоновой операции.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Интеллектуальная загрузка глобального плана", "", "CSV (*.csv);;Все файлы (*)"
+        )
+        if not path:
+            return
+        try:
+            tasks = read_tasks_csv(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "CSV", f"Не удалось прочитать файл:\n{exc}")
+            return
+        if not tasks:
+            QMessageBox.information(self, "CSV", "В файле не найдены строки задач.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Интеллектуальная загрузка",
+            f"Задач в CSV: {len(tasks)}.\n\nКаждая строка будет последовательно сравнена нейросетью "
+            "со всеми существующими общими задачами. В конец списка попадут только задачи без "
+            "смыслового пересечения. Процесс может занять длительное время. Продолжить?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        log_event("intelligent CSV import started", path=path, rows=len(tasks))
+        self._start_job(
+            "Интеллектуальная загрузка CSV",
+            lambda report: self.planner.intelligent_import(tasks, progress=report),
+            refresh=True,
+            with_progress=True,
+        )
+
+    def export_global_csv(self) -> None:
+        if self._running_jobs:
+            QMessageBox.information(self, "Выгрузка", "Дождитесь завершения текущей фоновой операции.")
+            return
+        rows = self.db.global_tasks()
+        if not rows:
+            QMessageBox.information(self, "Выгрузка", "Общий список пуст.")
+            return
+        default_name = f"global_plan_{date.today().isoformat()}.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Выгрузить общий список", default_name, "CSV (*.csv)"
+        )
+        if not path:
+            return
+        if not path.casefold().endswith(".csv"):
+            path += ".csv"
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as file:
+                writer = csv.writer(file, delimiter=";")
+                writer.writerow(["task"])
+                for row in rows:
+                    writer.writerow([row["text"]])
+            log_event("global CSV exported", path=path, rows=len(rows))
+            QMessageBox.information(self, "Выгрузка завершена", f"Выгружено задач: {len(rows)}\n{path}")
+        except OSError as exc:
+            log_event("global CSV export failed", path=path, error=str(exc))
+            QMessageBox.warning(self, "Ошибка выгрузки", str(exc))
 
     def import_updated_csv(self) -> None:
         """Insert new details from an updated CSV after the matching root topic."""
@@ -972,13 +1104,23 @@ class MainWindow(QMainWindow):
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(self.db.get_settings(), self)
+        if self._running_jobs:
+            dlg.clear_data_button.setEnabled(False)
+            dlg.clear_data_button.setToolTip("Очистка недоступна во время фоновой операции")
         dlg.showFullScreen()
         if dlg.exec() == QDialog.DialogCode.Accepted:
             values = dlg.values()
             self.db.set_settings(values)
+            if dlg.clear_all_requested:
+                self.db.clear_all_learning_data()
+                log_event("all learning data cleared by user")
+                QMessageBox.information(
+                    self, "Очистка завершена",
+                    "Глобальный список, недельные и дневные планы, история выполнения и штрафные задачи очищены."
+                )
             self.configure_web_server()
             self.refresh()
-            log_event("settings saved", keys=sorted(values))
+            log_event("settings saved", keys=sorted(values), cleared_data=dlg.clear_all_requested)
 
     def refresh_checks(self) -> None:
         def run() -> dict[str, Any]:
