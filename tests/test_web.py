@@ -10,10 +10,19 @@ from pathlib import Path
 
 from database import Database
 from planner import Planner
-from web_server import _global_window, build_state, create_server, parse_csv_text
+from web_server import HTML, _global_window, build_state, create_server, parse_csv_text
 
 
 class WebPlannerTests(unittest.TestCase):
+    def test_web_task_area_is_vertical_full_width_and_touch_scrollable(self):
+        # Keep the task list as the only flexible scrolling region. The penalty
+        # footer must be a full-width sibling below it, not a side column.
+        self.assertIn("#content{display:flex;flex:1 1 auto;flex-direction:column", HTML)
+        self.assertIn("overflow-y:auto;flex:1 1 auto;min-width:0;min-height:0;width:100%", HTML)
+        self.assertIn("-webkit-overflow-scrolling:touch;overscroll-behavior-y:contain;touch-action:pan-y", HTML)
+        self.assertIn(".footer{flex:0 0 auto;width:100%;max-width:100%", HTML)
+        self.assertIn(".item{display:block;flex:0 0 auto;width:100%;max-width:100%", HTML)
+
     def test_global_window_shows_ten_before_and_thirty_after_first_incomplete(self):
         tasks = [
             {"id": str(i), "text": f"task {i}", "coverage_pct": 100.0 if i < 15 else 0.0}
