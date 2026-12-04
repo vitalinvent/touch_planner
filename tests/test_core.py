@@ -23,14 +23,19 @@ class FakeAI:
                 {"weekly_task_id": task_id, "text": f"Практика по теме {task_id}", "estimated_hours": 0.5}
                 for task_id in ids
             ]}
-        if 'Ты декомпозируешь ОДНУ глобальную учебную задачу' in system_prompt:
+        if 'Ты анализируешь одну глобальную учебную задачу' in system_prompt:
             import re
             match = re.search(r'Глобальная задача: (.+)', user_prompt)
             topic = match.group(1).strip() if match else 'учебная тема'
-            return {"tasks": [
-                {"text": f"Прочитать и разобрать ключевые понятия: {topic}", "estimated_hours": 0.1},
-                {"text": f"Выполнить маленький практический пример: {topic}", "estimated_hours": 0.1},
-            ]}
+            return {
+                "difficulty": 3,
+                "estimated_total_hours": 4.5,
+                "subtasks_count": 8,
+                "daily_tasks": [
+                    {"text": f"Прочитать и разобрать ключевые понятия: {topic}", "estimated_hours": 0.1},
+                    {"text": f"Выполнить маленький практический пример: {topic}", "estimated_hours": 0.1},
+                ],
+            }
         if 'Ты оцениваешь покрытие учебного плана' in system_prompt:
             import re
             ids = re.findall(r'"global_id":\s*"([^"]+)"', user_prompt)
@@ -59,7 +64,7 @@ class DecompositionTrackingAI(FakeAI):
         self.decomposition_prompts = []
 
     def chat_json(self, system_prompt, user_prompt):
-        if 'Ты декомпозируешь ОДНУ глобальную учебную задачу' in system_prompt:
+        if 'Ты анализируешь одну глобальную учебную задачу' in system_prompt:
             self.decomposition_prompts.append(user_prompt)
         return super().chat_json(system_prompt, user_prompt)
 
@@ -144,8 +149,9 @@ class PlannerCoreTests(unittest.TestCase):
 
     def test_daily_decomposition_only_uses_first_twelve_available_global_topics(self):
         db = Database(Path(self.temp.name) / "daily-first-twelve.sqlite3")
-        db.set_settings({"daily_min_tasks": 24, "daily_steps_per_global": 2,
-                         "daily_source_limit": 12, "hours_per_day": 8.0})
+        db.set_settings({"daily_min_tasks": 24, "daily_steps_per_global": 8,
+                         "daily_source_limit": 12, "hours_per_day": 8.0,
+                         "weekday_hours": [8.0] * 7})
         db.import_global_tasks([f"Topic {i:02d} · Description of topic {i:02d}" for i in range(1, 21)], replace=True)
         planner = Planner(db)
         planner._client = lambda: DecompositionTrackingAI()
@@ -158,16 +164,126 @@ class PlannerCoreTests(unittest.TestCase):
 
     def test_daily_decomposition_progress_reports_source_slice_not_whole_global_count(self):
         db = Database(Path(self.temp.name) / "daily-progress.sqlite3")
-        db.set_settings({"daily_min_tasks": 2, "daily_steps_per_global": 2, "daily_source_limit": 12})
+        db.set_settings({"daily_min_tasks": 4, "daily_steps_per_global": 8, "daily_source_limit": 4})
         db.import_global_tasks([f"Topic {i}" for i in range(1, 40)], replace=True)
         planner = Planner(db)
         planner._client = lambda: DecompositionTrackingAI()
         updates = []
         daily = planner.generate_daily(date(2026, 12, 4), progress=updates.append)
-        self.assertTrue(any("источников выбрано 12" in item for item in updates))
-        self.assertTrue(any("источник 1/12" in item for item in updates))
-        self.assertEqual(daily["source_topics_checked"], 1)
-        self.assertEqual(daily["source_topics_selected"], 12)
+        self.assertTrue(any("выбрано источников 4" in item for item in updates))
+        self.assertTrue(any("тему 1/4" in item for item in updates))
+        self.assertEqual(daily["source_topics_checked"], 2)
+        self.assertEqual(daily["source_topics_selected"], 4)
+
+    def test_weekday_hours_fall_back_to_common_daily_hours_when_unset(self):
+        db = Database(Path(self.temp.name) / "weekday-fallback.sqlite3")
+        db.set_settings({"hours_per_day": 3.25, "weekday_hours": []})
+        planner = Planner(db)
+        self.assertEqual(planner._hours_for_weekday(date(2026, 12, 4), db.get_settings()), 3.25)
+
+    def test_source_limit_is_clamped_to_at_least_four(self):
+        db = Database(Path(self.temp.name) / "source-min-four.sqlite3")
+        db.set_settings({"daily_source_limit": 1, "daily_min_tasks": 4, "daily_steps_per_global": 1})
+        db.import_global_tasks([f"Topic {i}" for i in range(1, 10)], replace=True)
+        planner = Planner(db)
+        planner._client = lambda: FakeAI()
+        daily = planner.generate_daily(date(2026, 12, 4))
+        self.assertEqual(daily["source_topics_selected"], 4)
+
+    def test_v9_database_migrates_global_ai_analysis_columns_without_losing_task_id(self):
+        path = Path(self.temp.name) / "old-global-schema.sqlite3"
+        import sqlite3
+        con = sqlite3.connect(path)
+        con.execute("""CREATE TABLE global_tasks (
+            id TEXT PRIMARY KEY, text TEXT NOT NULL, position INTEGER NOT NULL,
+            coverage_pct REAL NOT NULL DEFAULT 0, child_task_ids TEXT NOT NULL DEFAULT '',
+            completed_child_task_ids TEXT NOT NULL DEFAULT '', display_code TEXT NOT NULL DEFAULT '',
+            parent_id TEXT, created_at TEXT NOT NULL)""")
+        con.execute(
+            "INSERT INTO global_tasks(id,text,position,created_at) VALUES(?,?,?,?)",
+            ("stable-parent-id", "Python basics", 0, "2026-01-01T00:00:00"),
+        )
+        con.commit()
+        con.close()
+        upgraded = Database(path)
+        row = upgraded.global_tasks()[0]
+        self.assertEqual(row["id"], "stable-parent-id")
+        self.assertEqual(row["difficulty"], 0)
+        self.assertEqual(row["estimated_hours"], 0)
+        self.assertEqual(row["planned_subtasks"], 0)
+        upgraded.update_global_task_analysis("stable-parent-id", 5, 12.5, 18)
+        row = upgraded.global_tasks()[0]
+        self.assertEqual((row["difficulty"], row["estimated_hours"], row["planned_subtasks"]), (5, 12.5, 18))
+
+    def test_v9_setting_defaults_migrate_to_four_sources_and_ai_selected_subtask_cap(self):
+        path = Path(self.temp.name) / "settings-migration.sqlite3"
+        db = Database(path)
+        db.set_settings({"daily_source_limit": 12, "daily_steps_per_global": 2})
+        upgraded = Database(path)
+        settings = upgraded.get_settings()
+        self.assertEqual(settings["daily_source_limit"], 4)
+        self.assertEqual(settings["daily_steps_per_global"], 8)
+
+    def test_ai_analysis_metadata_is_saved_on_global_topic(self):
+        today = date(2026, 12, 4)
+        daily = self.planner.generate_daily(today)
+        parent = next(x for x in self.db.global_tasks() if x["id"] == daily["tasks"][0]["global_task_id"])
+        self.assertEqual(parent["difficulty"], 3)
+        self.assertEqual(parent["estimated_hours"], 4.5)
+        self.assertEqual(parent["planned_subtasks"], 8)
+        self.assertGreaterEqual(daily["tasks"][0]["estimated_hours"], 0.05)
+
+    def test_daily_hours_are_selected_by_weekday_and_never_exceeded(self):
+        db = Database(Path(self.temp.name) / "weekday-budget.sqlite3")
+        db.set_settings({
+            "daily_min_tasks": 24, "daily_source_limit": 4,
+            "daily_steps_per_global": 8, "hours_per_day": 4.0,
+            "weekday_hours": [2.0, 2.0, 2.0, 2.0, 0.5, 1.0, 1.5],
+        })
+        db.import_global_tasks([f"Topic {i}" for i in range(1, 10)], replace=True)
+        planner = Planner(db)
+        planner._client = lambda: FakeAI()
+        friday = date(2026, 12, 4)  # Friday = index 4, 0.5 hours
+        daily = planner.generate_daily(friday)
+        total = sum(x["estimated_hours"] for x in daily["tasks"])
+        self.assertLessEqual(total, 0.5 + 0.001)
+        self.assertEqual(daily["daily_hours_limit"], 0.5)
+        self.assertLessEqual(len(daily["tasks"]), 24)
+
+    def test_no_new_tasks_when_daily_count_limit_is_already_reached(self):
+        db = Database(Path(self.temp.name) / "task-cap.sqlite3")
+        db.set_settings({"daily_min_tasks": 4, "weekday_hours": [8.0] * 7})
+        db.import_global_tasks(["Python", "Linux", "Docker", "Kubernetes"], replace=True)
+        day = date(2026, 12, 4)
+        db.ensure_daily_plan_row(day.isoformat())
+        db.append_daily_tasks(day.isoformat(), [
+            {"text": f"Existing task {i}", "estimated_hours": 0.1} for i in range(4)
+        ])
+        class MustNotCallAI:
+            def chat_json(self, *args, **kwargs):
+                raise AssertionError("AI must not be called when daily task limit is full")
+        planner = Planner(db)
+        planner._client = lambda: MustNotCallAI()
+        result = planner.generate_daily(day, force=True)
+        self.assertEqual(result["added"], 0)
+        self.assertEqual(len(result["tasks"]), 4)
+
+    def test_no_new_tasks_when_weekday_hour_budget_is_already_used(self):
+        db = Database(Path(self.temp.name) / "hour-cap.sqlite3")
+        db.set_settings({"daily_min_tasks": 24, "weekday_hours": [0.5] * 7})
+        db.import_global_tasks(["Python", "Linux", "Docker", "Kubernetes"], replace=True)
+        day = date(2026, 12, 4)
+        db.ensure_daily_plan_row(day.isoformat())
+        db.append_daily_tasks(day.isoformat(), [{"text": "Existing work", "estimated_hours": 0.5}])
+        class MustNotCallAI:
+            def chat_json(self, *args, **kwargs):
+                raise AssertionError("AI must not be called when hour budget is full")
+        planner = Planner(db)
+        planner._client = lambda: MustNotCallAI()
+        result = planner.generate_daily(day, force=True)
+        self.assertEqual(result["added"], 0)
+        self.assertEqual(len(result["tasks"]), 1)
+        self.assertEqual(result["daily_hours_limit"], 0.5)
 
     def test_penalty_count_is_incremented_once_for_previous_day(self):
         today = date.today().isoformat()

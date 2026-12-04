@@ -57,15 +57,24 @@ main{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;padding:
 <div class="field"><label for="searchEnabled">Включить поиск задач Google</label><input id="searchEnabled" type="checkbox"></div>
 <div class="field"><label for="aiTaskCheck">Разрешить AI-проверку покрытия и штрафных задач</label><input id="aiTaskCheck" type="checkbox"></div>
 <div class="field"><label for="fontSize">Размер текста задач</label><input id="fontSize" type="number" min="10" max="42"></div>
-<div class="field"><label for="minTasks">Минимум дневных задач</label><input id="minTasks" type="number" min="1" max="100"></div>
-<div class="field"><label for="hours">Часов на день</label><input id="hours" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="minTasks">Максимум дневных задач (минимум 4)</label><input id="minTasks" type="number" min="4" max="100"></div>
+<div class="field"><label for="sourceLimit">Глобальных тем за цикл (минимум 4)</label><input id="sourceLimit" type="number" min="4" max="100"></div>
+<div class="field"><label for="steps">Максимум шагов от одной глобальной темы (AI выбирает число)</label><input id="steps" type="number" min="1" max="12"></div>
+<div class="field"><label for="hours">Часов по умолчанию на день</label><input id="hours" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="dailyTokens">Максимум токенов ответа AI для дневного планирования</label><input id="dailyTokens" type="number" min="256" max="8192"></div>
+<div class="field"><label for="hoursMon">Часов на понедельник</label><input id="hoursMon" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="hoursTue">Часов на вторник</label><input id="hoursTue" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="hoursWed">Часов на среду</label><input id="hoursWed" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="hoursThu">Часов на четверг</label><input id="hoursThu" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="hoursFri">Часов на пятницу</label><input id="hoursFri" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="hoursSat">Часов на субботу</label><input id="hoursSat" type="number" min="0.25" max="16" step="0.25"></div>
+<div class="field"><label for="hoursSun">Часов на воскресенье</label><input id="hoursSun" type="number" min="0.25" max="16" step="0.25"></div>
 <div class="field"><label for="topHeight">Высота верхних кнопок, px</label><input id="topHeight" type="number" min="40" max="180"></div>
 <div class="field"><label for="globalHeight">Высота строк общих задач, px</label><input id="globalHeight" type="number" min="25" max="180"></div>
 <div class="field"><label for="dailyHeight">Высота строк дневных задач, px</label><input id="dailyHeight" type="number" min="25" max="180"></div>
 <div class="field"><label for="penaltyHeight">Высота блока штрафа, px</label><input id="penaltyHeight" type="number" min="30" max="180"></div>
 <div class="field"><label for="coveredThreshold">Порог покрытия глобальной темы, %</label><input id="coveredThreshold" type="number" min="50" max="100"></div>
 <div class="field"><label for="matchThreshold">Порог смыслового совпадения, %</label><input id="matchThreshold" type="number" min="40" max="100"></div>
-<div class="field"><label for="steps">Шагов от одной глобальной темы</label><input id="steps" type="number" min="1" max="8"></div>
 <div class="field"><label for="port">Порт веб-интерфейса</label><input id="port" type="number" min="1024" max="65535"></div>
 <button class="action" onclick="saveSettings()">СОХРАНИТЬ НАСТРОЙКИ</button><button class="action" onclick="show('day')">ОТМЕНА</button>
 <p class="searchNote">Изменение порта требует перезапуска приложения. Веб-интерфейс доступен в локальной сети компьютера.</p>
@@ -80,8 +89,8 @@ function render(){if(!state)return;document.documentElement.style.setProperty('-
 function coverageColor(p){let a=[128,110,93],b=[110,137,118],t=Math.max(0,Math.min(1,p/100));return 'rgb('+a.map((v,i)=>Math.round(v+(b[i]-v)*t)).join(',')+')'}
 async function refresh(){try{state=await api('/api/state');render()}catch(e){document.getElementById('meta').textContent='Ошибка: '+e.message}}
 async function toggle(id){try{await api('/api/toggle',{method:'POST',body:JSON.stringify({task_id:id})});await refresh()}catch(e){alert(e.message)}}
-function fillSettings(){if(!state)return;let s=state.settings;document.getElementById('searchPrefix').value=s.search_prefix||'';document.getElementById('searchEnabled').checked=s.task_search_enabled!==false;document.getElementById('aiTaskCheck').checked=s.ai_task_check_enabled!==false;document.getElementById('fontSize').value=s.task_font_size||20;document.getElementById('minTasks').value=s.daily_min_tasks||24;document.getElementById('hours').value=s.hours_per_day||2;document.getElementById('topHeight').value=s.top_button_height||72;document.getElementById('globalHeight').value=s.global_item_height||35;document.getElementById('dailyHeight').value=s.daily_item_height||35;document.getElementById('penaltyHeight').value=s.penalty_item_height||58;document.getElementById('coveredThreshold').value=s.covered_threshold||90;document.getElementById('matchThreshold').value=s.semantic_match_threshold||75;document.getElementById('steps').value=s.daily_steps_per_global||2;document.getElementById('port').value=s.web_port||8765}
-async function saveSettings(){let v={search_prefix:document.getElementById('searchPrefix').value,task_search_enabled:document.getElementById('searchEnabled').checked,ai_task_check_enabled:document.getElementById('aiTaskCheck').checked,task_font_size:+document.getElementById('fontSize').value,daily_min_tasks:+document.getElementById('minTasks').value,hours_per_day:+document.getElementById('hours').value,top_button_height:+document.getElementById('topHeight').value,global_item_height:+document.getElementById('globalHeight').value,daily_item_height:+document.getElementById('dailyHeight').value,penalty_item_height:+document.getElementById('penaltyHeight').value,covered_threshold:+document.getElementById('coveredThreshold').value,semantic_match_threshold:+document.getElementById('matchThreshold').value,daily_steps_per_global:+document.getElementById('steps').value,web_port:+document.getElementById('port').value};try{await api('/api/settings',{method:'POST',body:JSON.stringify(v)});await refresh();alert('Настройки сохранены. Для изменения порта перезапустите программу.');show('day')}catch(e){alert(e.message)}}
+function fillSettings(){if(!state)return;let s=state.settings;document.getElementById('searchPrefix').value=s.search_prefix||'';document.getElementById('searchEnabled').checked=s.task_search_enabled!==false;document.getElementById('aiTaskCheck').checked=s.ai_task_check_enabled!==false;document.getElementById('fontSize').value=s.task_font_size||20;document.getElementById('minTasks').value=s.daily_min_tasks||24;document.getElementById('sourceLimit').value=s.daily_source_limit||4;document.getElementById('steps').value=s.daily_steps_per_global||8;document.getElementById('hours').value=s.hours_per_day||2;document.getElementById('dailyTokens').value=s.daily_max_tokens||2048;let wh=Array.isArray(s.weekday_hours)&&s.weekday_hours.length===7?s.weekday_hours:Array(7).fill(s.hours_per_day||2);['hoursMon','hoursTue','hoursWed','hoursThu','hoursFri','hoursSat','hoursSun'].forEach((id,i)=>document.getElementById(id).value=wh[i]);document.getElementById('topHeight').value=s.top_button_height||72;document.getElementById('globalHeight').value=s.global_item_height||35;document.getElementById('dailyHeight').value=s.daily_item_height||35;document.getElementById('penaltyHeight').value=s.penalty_item_height||58;document.getElementById('coveredThreshold').value=s.covered_threshold||90;document.getElementById('matchThreshold').value=s.semantic_match_threshold||75;document.getElementById('port').value=s.web_port||8765}
+async function saveSettings(){let v={search_prefix:document.getElementById('searchPrefix').value,task_search_enabled:document.getElementById('searchEnabled').checked,ai_task_check_enabled:document.getElementById('aiTaskCheck').checked,task_font_size:+document.getElementById('fontSize').value,daily_min_tasks:+document.getElementById('minTasks').value,daily_source_limit:+document.getElementById('sourceLimit').value,daily_steps_per_global:+document.getElementById('steps').value,hours_per_day:+document.getElementById('hours').value,daily_max_tokens:+document.getElementById('dailyTokens').value,weekday_hours:['hoursMon','hoursTue','hoursWed','hoursThu','hoursFri','hoursSat','hoursSun'].map(id=>+document.getElementById(id).value),top_button_height:+document.getElementById('topHeight').value,global_item_height:+document.getElementById('globalHeight').value,daily_item_height:+document.getElementById('dailyHeight').value,penalty_item_height:+document.getElementById('penaltyHeight').value,covered_threshold:+document.getElementById('coveredThreshold').value,semantic_match_threshold:+document.getElementById('matchThreshold').value,web_port:+document.getElementById('port').value};try{await api('/api/settings',{method:'POST',body:JSON.stringify(v)});await refresh();alert('Настройки сохранены. Для изменения порта перезапустите программу.');show('day')}catch(e){alert(e.message)}}
 async function loadLogs(){try{let x=await api('/api/logs');document.getElementById('logContent').textContent=x.events.join('\n')||'Нет записей'}catch(e){document.getElementById('logContent').textContent=e.message}}
 async function generateDay(){try{let r=await api('/api/generate-day',{method:'POST',body:'{}'});document.getElementById('meta').textContent=r.started?'Генерация дневного плана…':(r.message||'Уже выполняется');}catch(e){alert(e.message)}}
 refresh();setInterval(()=>{if(['global','day','search'].includes(current))refresh()},12000);show('day');
@@ -296,12 +305,13 @@ class PlannerRequestHandler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": changed})
             elif path == "/api/settings":
                 numeric_ranges = {
-                    "task_font_size": (10, 42), "daily_min_tasks": (1, 100),
+                    "task_font_size": (10, 42), "daily_min_tasks": (4, 100),
+                    "daily_source_limit": (4, 100), "daily_steps_per_global": (1, 12),
                     "hours_per_day": (0.25, 16), "top_button_height": (40, 180),
                     "web_port": (1024, 65535), "global_item_height": (25, 180),
                     "daily_item_height": (25, 180), "penalty_item_height": (30, 180),
                     "covered_threshold": (50, 100), "semantic_match_threshold": (40, 100),
-                    "daily_steps_per_global": (1, 8),
+                    "daily_max_tokens": (256, 8192),
                 }
                 values: dict[str, Any] = {}
                 for key, (minimum, maximum) in numeric_ranges.items():
@@ -310,6 +320,14 @@ class PlannerRequestHandler(BaseHTTPRequestHandler):
                         if not minimum <= value <= maximum:
                             raise ValueError(f"Значение {key} должно быть от {minimum} до {maximum}")
                         values[key] = int(value) if key != "hours_per_day" else value
+                if "weekday_hours" in data:
+                    weekday_hours = data["weekday_hours"]
+                    if not isinstance(weekday_hours, list) or len(weekday_hours) != 7:
+                        raise ValueError("weekday_hours должен содержать 7 значений от понедельника до воскресенья")
+                    parsed_hours = [float(x) for x in weekday_hours]
+                    if any(x < 0.25 or x > 16 for x in parsed_hours):
+                        raise ValueError("Часы для каждого дня должны быть от 0.25 до 16")
+                    values["weekday_hours"] = parsed_hours
                 if "search_prefix" in data:
                     prefix = str(data["search_prefix"])
                     if len(prefix) > 500:

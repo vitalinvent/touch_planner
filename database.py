@@ -29,9 +29,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # LAN web login defaults; change these values before exposing the server.
     "web_username": "admin",
     "web_password": "planner123",
-    "daily_min_tasks": 24,
-    "daily_steps_per_global": 2,
-    "daily_source_limit": 12,
+    "daily_min_tasks": 24,  # legacy key; now used as the maximum task count per day
+    "daily_steps_per_global": 8,  # maximum accepted subtasks; AI chooses the actual number
+    "daily_source_limit": 4,
+    "daily_max_tokens": 2048,
+    "weekday_hours": [],  # empty means inherit the common hours_per_day value
     # Intelligent CSV comparison performance controls
     "compare_mode": "balanced",
     "compare_candidates": 10,
@@ -147,6 +149,9 @@ class Database:
                     completed_child_task_ids TEXT NOT NULL DEFAULT '',
                     display_code TEXT NOT NULL DEFAULT '',
                     parent_id TEXT,
+                    difficulty INTEGER NOT NULL DEFAULT 0,
+                    estimated_hours REAL NOT NULL DEFAULT 0,
+                    planned_subtasks INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
 
@@ -210,8 +215,20 @@ class Database:
             self._ensure_column(con, "global_tasks", "completed_child_task_ids", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(con, "global_tasks", "display_code", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(con, "global_tasks", "parent_id", "TEXT")
+            self._ensure_column(con, "global_tasks", "difficulty", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(con, "global_tasks", "estimated_hours", "REAL NOT NULL DEFAULT 0")
+            self._ensure_column(con, "global_tasks", "planned_subtasks", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(con, "daily_tasks", "global_task_id", "TEXT")
             self._ensure_column(con, "penalty_tasks", "last_counted_date", "TEXT NOT NULL DEFAULT ''")
+            existing_setting_rows = {
+                row["key"]: row["value"] for row in con.execute("SELECT key, value FROM settings")
+            }
+            # v9 defaults were 12 source topics and 2 fixed subtasks. Turn those
+            # defaults into 4 source topics and an AI-selected cap of 8 steps.
+            if existing_setting_rows.get("daily_source_limit") == "12":
+                con.execute("UPDATE settings SET value=? WHERE key='daily_source_limit'", (json.dumps(4),))
+            if existing_setting_rows.get("daily_steps_per_global") == "2":
+                con.execute("UPDATE settings SET value=? WHERE key='daily_steps_per_global'", (json.dumps(8),))
             for key, value in DEFAULT_SETTINGS.items():
                 con.execute(
                     "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
@@ -518,9 +535,39 @@ class Database:
         with self.connection() as con:
             rows = con.execute(
                 "SELECT id, text, position, coverage_pct, child_task_ids, completed_child_task_ids, "
-                "display_code, parent_id FROM global_tasks ORDER BY position, id"
+                "display_code, parent_id, difficulty, estimated_hours, planned_subtasks "
+                "FROM global_tasks ORDER BY position, id"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def eligible_global_tasks(self, coverage_threshold: float, exclude_ids: Iterable[str], limit: int) -> list[dict[str, Any]]:
+        """Fetch only the first requested number of unfinished global topics."""
+        excluded = [str(x) for x in exclude_ids if str(x)]
+        query = (
+            "SELECT id, text, position, coverage_pct, child_task_ids, completed_child_task_ids, "
+            "display_code, parent_id, difficulty, estimated_hours, planned_subtasks "
+            "FROM global_tasks WHERE coverage_pct < ?"
+        )
+        params: list[Any] = [float(coverage_threshold)]
+        if excluded:
+            query += " AND id NOT IN (" + ",".join("?" for _ in excluded) + ")"
+            params.extend(excluded)
+        query += " ORDER BY position, id LIMIT ?"
+        params.append(max(4, min(100, int(limit))))
+        with self.connection() as con:
+            rows = con.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_global_task_analysis(
+        self, global_id: str, difficulty: int, estimated_hours: float, planned_subtasks: int
+    ) -> None:
+        """Persist AI analysis of the complete global topic."""
+        with self.connection() as con:
+            con.execute(
+                "UPDATE global_tasks SET difficulty=?, estimated_hours=?, planned_subtasks=? WHERE id=?",
+                (max(1, min(5, int(difficulty))), max(0.1, float(estimated_hours)),
+                 max(1, int(planned_subtasks)), str(global_id)),
+            )
 
     def last_completed_global_task_id(self) -> str | None:
         with self.connection() as con:

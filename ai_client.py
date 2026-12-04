@@ -20,7 +20,7 @@ class AIClient:
         self.api_key = str(settings.get("api_key", "")).strip()
         self.timeout = int(settings.get("timeout", 180))
         self.temperature = float(settings.get("temperature", 0.25))
-        self.max_tokens = max(64, int(settings.get("max_tokens", settings.get("compare_max_tokens", 384))))
+        self.max_tokens = max(64, int(settings.get("max_tokens", settings.get("daily_max_tokens", 2048))))
 
     def chat_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
         if not self.model:

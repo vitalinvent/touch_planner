@@ -158,15 +158,30 @@ class Planner:
         first = re.split(r"[.!?;]", raw, maxsplit=1)[0].strip()
         return (first or raw)[:100]
 
+    def _hours_for_weekday(self, target_day: date, settings: dict[str, Any]) -> float:
+        """Resolve an independent hour budget for Monday..Sunday."""
+        default_hours = max(0.25, float(settings.get("hours_per_day", 2.0)))
+        configured = settings.get("weekday_hours", [])
+        try:
+            if isinstance(configured, dict):
+                value = configured.get(str(target_day.weekday()), configured.get(target_day.weekday(), default_hours))
+            elif isinstance(configured, (list, tuple)) and len(configured) > target_day.weekday():
+                value = configured[target_day.weekday()]
+            else:
+                value = default_hours
+            return max(0.25, min(16.0, float(value)))
+        except (TypeError, ValueError):
+            return default_hours
+
     def generate_daily(self, target_day: date, force: bool = False, progress=None) -> dict[str, Any]:
-        """Build today's list directly from a small, ordered slice of the global plan."""
+        """Analyze a small slice of global topics and decompose within strict daily limits."""
         day_key = target_day.isoformat()
         settings = self._settings()
-        hours_per_day = max(0.25, float(settings.get("hours_per_day", 2.0)))
+        hours_per_day = self._hours_for_weekday(target_day, settings)
         threshold = float(settings.get("covered_threshold", 90))
-        minimum = max(1, int(settings.get("daily_min_tasks", 24)))
-        steps_per_global = max(1, min(8, int(settings.get("daily_steps_per_global", 2))))
-        source_limit = max(1, min(100, int(settings.get("daily_source_limit", 12))))
+        max_daily_tasks = max(4, min(100, int(settings.get("daily_min_tasks", 24))))
+        max_subtasks_per_global = max(1, min(12, int(settings.get("daily_steps_per_global", 8))))
+        source_limit = max(4, min(100, int(settings.get("daily_source_limit", 4))))
 
         existing = self.db.daily_plan(day_key)
         if existing is None or not existing.get("tasks"):
@@ -183,140 +198,199 @@ class Planner:
             existing = self.db.daily_plan(day_key) or {"tasks": []}
 
         current_tasks = existing.get("tasks", [])
-        if len(current_tasks) >= minimum and not force:
-            return existing
         used_hours = sum(max(0.05, float(x.get("estimated_hours", 0.25))) for x in current_tasks)
-        available_hours = max(0.0, hours_per_day - used_hours)
-        if len(current_tasks) >= minimum or available_hours <= 0.001:
+        remaining_hours = max(0.0, hours_per_day - used_hours)
+        remaining_slots = max(0, max_daily_tasks - len(current_tasks))
+        # A forced scheduled cycle may append work, but never bypasses the hard caps.
+        if remaining_slots <= 0 or remaining_hours < 0.05:
+            if progress:
+                progress(
+                    f"Дневной лимит достигнут · задач {len(current_tasks)}/{max_daily_tasks} · "
+                    f"часы {used_hours:.2f}/{hours_per_day:.2f} · новые действия не добавлены"
+                )
+            existing["added"] = 0
+            existing["source_topics_checked"] = 0
+            existing["source_topics_selected"] = 0
+            existing["daily_hours_limit"] = hours_per_day
+            existing["daily_task_limit"] = max_daily_tasks
             return existing
 
         parents_in_day = {str(x.get("global_task_id")) for x in current_tasks if x.get("global_task_id")}
-        # IMPORTANT: only inspect the first configured number of eligible global
-        # topics. Do not walk all hundreds of rows just to fill a small daily list.
-        eligible = [
-            x for x in self.db.global_tasks()
-            if float(x.get("coverage_pct", 0)) < threshold and str(x["id"]) not in parents_in_day
-        ]
-        global_tasks = eligible[:source_limit]
+        # SQL applies ORDER BY/LIMIT so the whole 600+ row list is not loaded or traversed.
+        selected_sources = self.db.eligible_global_tasks(threshold, parents_in_day, source_limit)
         generated: list[dict[str, Any]] = []
         ai_errors: list[str] = []
         completed_texts = [x["text"] for x in self.db.completed_materials(limit=150)]
-        needed = max(0, minimum - len(current_tasks))
+        source_analysis: list[dict[str, Any]] = []
         client = self._client()
         topics_processed = 0
-        log_event("daily decomposition settings", date=day_key, source_limit=source_limit,
-                  selected_sources=len(global_tasks), minimum=minimum, steps_per_global=steps_per_global,
-                  hours_per_day=hours_per_day, current_tasks=len(current_tasks),
-                  selected_global_ids=[str(x["id"]) for x in global_tasks])
+
+        log_event(
+            "daily decomposition settings", date=day_key, weekday=target_day.weekday(),
+            daily_hours_limit=hours_per_day, daily_task_limit=max_daily_tasks,
+            daily_tasks_existing=len(current_tasks), existing_hours=round(used_hours, 2),
+            remaining_hours=round(remaining_hours, 2), remaining_slots=remaining_slots,
+            source_limit=source_limit, selected_sources=len(selected_sources),
+            max_subtasks_per_global=max_subtasks_per_global,
+            selected_global_ids=[str(x["id"]) for x in selected_sources],
+        )
         if progress:
             progress(
-                f"Дневной план · текущих задач {len(current_tasks)}/{minimum} · "
-                f"источников выбрано {len(global_tasks)} из первых {source_limit} доступных · "
-                f"лимит {hours_per_day:.1f} ч/день"
+                f"Дневной план · задач {len(current_tasks)}/{max_daily_tasks} · "
+                f"занято {used_hours:.2f}/{hours_per_day:.2f} ч · доступно {remaining_hours:.2f} ч · "
+                f"выбрано источников {len(selected_sources)} (не менее 4, если доступны)"
             )
 
-        for parent_index, parent in enumerate(global_tasks, start=1):
-            if len(generated) >= needed or available_hours - sum(x["estimated_hours"] for x in generated) <= 0.001:
+        system_prompt = """Ты анализируешь одну глобальную учебную задачу и планируешь её освоение.
+Сначала оцени всю задачу:
+- difficulty (целое 1..5): 1 — простой знакомый материал и прямое действие; 2 — небольшая тема с парой связанных понятий;
+  3 — несколько механизмов и самостоятельная практика; 4 — сложная тема с взаимосвязями, отладкой или несколькими этапами;
+  5 — большая/абстрактная тема, интеграция нескольких систем или полноценный практический проект.
+- estimated_total_hours — полные часы на освоение с чтением, практикой и проверкой понимания;
+- subtasks_count — сколько небольших действий всего необходимо для полного освоения.
+Оценивай реалистично, не занижай часы ради заполнения дневного списка.
+Затем составь только ту часть конкретных действий, которую реально выполнить СЕГОДНЯ в переданном
+лимите часов и свободных слотах списка. Количество daily_tasks выбери самостоятельно: не превышай
+max_daily_tasks_available и max_subtasks_per_global. Сумма estimated_hours у daily_tasks не должна
+превышать available_hours_today. Если полное освоение требует больше времени, верни только первые
+логичные действия для сегодняшней сессии, не пытайся уместить весь материал в один день.
+Каждое действие должно быть конкретным и проверяемым: изучить конкретный механизм, написать пример,
+запустить код, измерить результат, сравнить поведение или ответить на контрольные вопросы.
+Каждый text начинай с названия исходной темы и двоеточия. Не повторяй existing_child_steps и completed_materials.
+Верни только JSON:
+{"difficulty":3,"estimated_total_hours":6.5,"subtasks_count":9,
+ "daily_tasks":[{"text":"ТЕМА: конкретное действие","estimated_hours":0.5}]}.
+Не добавляй Markdown и никаких дополнительных ключей."""
+
+        for parent_index, parent in enumerate(selected_sources, start=1):
+            remaining_slots = max_daily_tasks - len(current_tasks) - len(generated)
+            remaining_hours = hours_per_day - used_hours - sum(float(x["estimated_hours"]) for x in generated)
+            if remaining_slots <= 0 or remaining_hours < 0.05:
                 break
             topics_processed += 1
             topic = self._topic_prefix(parent["text"])
-            if progress:
-                progress(
-                    f"Декомпозиция дня · добавлено {len(generated)}/{needed} · "
-                    f"источник {parent_index}/{len(global_tasks)} · ID {parent['id']} · {topic}"
-                )
-            parent_generated_before = len(generated)
             prior_children = self.db.global_child_materials(str(parent["id"]))
             prior_texts = [x["text"] for x in prior_children]
-            remaining = needed - len(generated)
-            requested_steps = min(steps_per_global, remaining)
-            per_step_budget = max(0.05, available_hours / max(1, remaining))
+            allowed_today = min(max_subtasks_per_global, remaining_slots)
+            if progress:
+                progress(
+                    f"AI анализирует тему {parent_index}/{len(selected_sources)} · {topic} · "
+                    f"задач {len(current_tasks) + len(generated)}/{max_daily_tasks} · "
+                    f"свободно {remaining_hours:.2f} ч · слотов до {allowed_today}"
+                )
+            weekday_name = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"][target_day.weekday()]
             prompt = (
                 f"Глобальная задача: {parent['text']}\n"
-                f"Краткое название темы для начала каждого пункта: {topic}\n"
                 f"ID глобальной задачи: {parent['id']}\n"
-                f"Создай ровно до {requested_steps} отдельных небольших дневных шагов.\n"
-                f"Остаток времени на день: {available_hours:.2f} часа.\n"
-                f"Ориентир на один шаг: до {per_step_budget:.2f} часа.\n"
-                "Каждый text ОБЯЗАТЕЛЬНО начинай с названия темы и двоеточия, например "
-                f"'{topic}: разобрать ...'.\n"
-                "Уже созданные дочерние шаги (не повторять):\n"
-                + self._json(prior_texts)
-                + "\nУже изученные материалы (не повторять):\n"
-                + self._json(completed_texts[-80:])
+                f"Короткое название темы для начала дневных действий: {topic}\n"
+                f"Сегодня: {target_day.isoformat()} ({weekday_name}).\n"
+                f"Лимит часов на сегодня: {hours_per_day:.2f}; осталось: {remaining_hours:.2f}.\n"
+                f"Свободных мест в дневном списке: {remaining_slots}. Максимум действий от этой темы сегодня: {allowed_today}.\n"
+                "Предыдущий анализ этой глобальной темы (если есть):\n"
+                + self._json({"difficulty": parent.get("difficulty"), "estimated_total_hours": parent.get("estimated_hours"),
+                              "subtasks_count": parent.get("planned_subtasks")})
+                + "\nСуществующие дочерние действия (не повторять):\n" + self._json(prior_texts)
+                + "\nРанее изученные действия (не повторять):\n" + self._json(completed_texts[-80:])
             )
+            added_for_parent = 0
+            analysis_saved = False
             try:
-                result = client.chat_json(
-                    """Ты декомпозируешь ОДНУ глобальную учебную задачу на конкретные действия.
-Верни только JSON без Markdown: {"tasks":[{"text":"ТЕМА: короткий конкретный шаг","estimated_hours":0.1}]}.
-Создай указанное число небольших, проверяемых шагов: прочитать небольшой раздел, разобраться с конкретным механизмом, написать или запустить пример, проверить результат, ответить на контрольные вопросы.
-Каждый пункт начинай с короткого названия исходной темы, затем двоеточие и действие. Не пиши общие формулировки вроде «изучить тему». Не повторяй существующие дочерние шаги и изученные материалы. Все шаги должны относиться только к переданной глобальной задаче. Учитывай доступные часы.""",
-                    prompt,
+                result = client.chat_json(system_prompt, prompt)
+                if not isinstance(result, dict):
+                    raise ValueError("AI вернул не JSON-объект анализа глобальной задачи")
+                difficulty = max(1, min(5, int(result.get("difficulty", 3))))
+                estimated_total = max(0.1, min(1000.0, float(result.get("estimated_total_hours", 1.0))))
+                planned_subtasks = max(1, min(100, int(result.get("subtasks_count", 1))))
+                self.db.update_global_task_analysis(str(parent["id"]), difficulty, estimated_total, planned_subtasks)
+                analysis_saved = True
+                source_analysis.append({
+                    "global_id": str(parent["id"]), "topic": topic, "difficulty": difficulty,
+                    "estimated_total_hours": estimated_total, "planned_subtasks": planned_subtasks,
+                })
+                daily_rows = result.get("daily_tasks", [])
+                if not isinstance(daily_rows, list):
+                    raise ValueError("Поле daily_tasks должно быть массивом")
+                log_event(
+                    "daily decomposition AI analysis", date=day_key, parent_id=str(parent["id"]),
+                    topic=topic, difficulty=difficulty, estimated_total_hours=estimated_total,
+                    planned_subtasks=planned_subtasks, returned_daily_tasks=len(daily_rows),
+                    available_hours=round(remaining_hours, 2), available_slots=remaining_slots,
+                    answer=self._json(result)[:5000],
                 )
-                rows = result.get("tasks", []) if isinstance(result, dict) else result
-                accepted = 0
-                log_event("daily decomposition AI response", date=day_key, parent_id=str(parent["id"]),
-                          topic=topic, requested_steps=requested_steps, answer=self._json(result)[:4000])
                 if progress:
                     progress(
-                        f"Ответ AI · источник {parent_index}/{len(global_tasks)} · "
-                        f"получено {len(rows) if isinstance(rows, list) else 0} пунктов · "
-                        f"тема: {topic} · ответ: {self._json(result)[:900]}"
+                        f"AI оценка · {topic} · сложность {difficulty}/5 · всего {estimated_total:.1f} ч · "
+                        f"примерно {planned_subtasks} подзадач · сегодня предложено {len(daily_rows)} · "
+                        f"ответ: {self._json(result)[:700]}"
                     )
-                for row in rows if isinstance(rows, list) else []:
+                for row in daily_rows[:allowed_today]:
                     if not isinstance(row, dict):
                         continue
                     raw_text = str(row.get("text", "")).strip()
                     if not raw_text:
                         continue
                     text = raw_text if raw_text.casefold().startswith(topic.casefold()) else f"{topic}: {raw_text}"
-                    try:
-                        estimate = float(row.get("estimated_hours", per_step_budget))
-                    except (TypeError, ValueError):
-                        estimate = per_step_budget
-                    estimate = max(0.05, min(1.0, estimate, per_step_budget * 1.5))
-                    same_parent_generated = [y["text"] for y in generated if str(y.get("global_task_id")) == str(parent["id"])]
-                    if any(local_similarity(text, x) >= 0.88 for x in prior_texts + same_parent_generated):
+                    same_parent = [
+                        x["text"] for x in generated if str(x.get("global_task_id")) == str(parent["id"])
+                    ]
+                    if any(local_similarity(text, old) >= 0.9 for old in prior_texts + same_parent):
                         continue
-                    free = available_hours - sum(x["estimated_hours"] for x in generated)
-                    if free < 0.05:
+                    free_hours = hours_per_day - used_hours - sum(float(x["estimated_hours"]) for x in generated)
+                    if free_hours < 0.05 or len(current_tasks) + len(generated) >= max_daily_tasks:
                         break
-                    estimate = min(estimate, free)
-                    generated.append({"global_task_id": str(parent["id"]), "text": text, "estimated_hours": estimate})
-                    accepted += 1
-                    if accepted >= requested_steps or len(generated) >= needed:
-                        break
+                    try:
+                        estimate = float(row.get("estimated_hours", estimated_total / planned_subtasks))
+                    except (TypeError, ValueError):
+                        estimate = estimated_total / planned_subtasks
+                    estimate = max(0.05, estimate)
+                    # Reject an action that does not fit; never silently exceed today's budget.
+                    if estimate > free_hours + 0.001:
+                        continue
+                    generated.append({
+                        "global_task_id": str(parent["id"]), "text": text,
+                        "estimated_hours": estimate,
+                    })
+                    added_for_parent += 1
+                if added_for_parent == 0:
+                    if not daily_rows:
+                        ai_errors.append(f"AI вернул пустой список дневных действий для темы: {topic}")
+                    else:
+                        ai_errors.append(f"AI не предложил действия, помещающиеся в текущие лимиты: {topic}")
+                    free_hours = hours_per_day - used_hours - sum(float(x["estimated_hours"]) for x in generated)
+                    fallback_text = f"{topic}: разобрать основные понятия и выполнить один небольшой практический пример"
+                    if (free_hours >= 0.05 and len(current_tasks) + len(generated) < max_daily_tasks
+                            and not any(local_similarity(fallback_text, old) >= 0.9 for old in prior_texts)):
+                        generated.append({
+                            "global_task_id": str(parent["id"]),
+                            "text": fallback_text,
+                            "estimated_hours": min(0.25, free_hours),
+                        })
+                        added_for_parent = 1
             except Exception as exc:
                 ai_errors.append(str(exc))
+                log_event("daily decomposition AI error", date=day_key, parent_id=str(parent["id"]), error=str(exc))
                 if progress:
                     progress(f"Ошибка AI · {topic} · {exc}")
-
-            created_for_parent = len(generated) - parent_generated_before
-            if created_for_parent < requested_steps:
-                fallback_steps = [
-                    f"{topic}: разобрать основные понятия и определения по теме {topic}",
-                    f"{topic}: выполнить практический пример и проверить результат",
-                    f"{topic}: составить краткий конспект и ответить на контрольные вопросы",
-                    f"{topic}: найти типичные ошибки и объяснить, как их избежать",
-                    f"{topic}: ответить без подсказок на вопросы по теме",
-                    f"{topic}: повторить ключевой механизм по собственной схеме",
-                ]
-                for text in fallback_steps:
-                    if created_for_parent >= requested_steps or len(generated) >= needed:
-                        break
-                    free = available_hours - sum(x["estimated_hours"] for x in generated)
-                    if free < 0.05:
-                        break
-                    same_parent_generated = [y["text"] for y in generated if str(y.get("global_task_id")) == str(parent["id"])]
-                    if any(local_similarity(text, x) >= 0.88 for x in prior_texts + same_parent_generated):
-                        continue
-                    estimate = min(per_step_budget, free)
-                    generated.append({"global_task_id": str(parent["id"]), "text": text, "estimated_hours": estimate})
-                    created_for_parent += 1
+                # Conservative local fallback; still respects both task and time caps.
+                free_hours = hours_per_day - used_hours - sum(float(x["estimated_hours"]) for x in generated)
+                if free_hours >= 0.05 and len(current_tasks) + len(generated) < max_daily_tasks:
+                    generated.append({
+                        "global_task_id": str(parent["id"]),
+                        "text": f"{topic}: разобрать основные понятия и выполнить один небольшой практический пример",
+                        "estimated_hours": min(0.25, free_hours),
+                    })
+                if not analysis_saved:
+                    self.db.update_global_task_analysis(str(parent["id"]), 3, 1.0, 4)
+                    source_analysis.append({
+                        "global_id": str(parent["id"]), "topic": topic, "difficulty": 3,
+                        "estimated_total_hours": 1.0, "planned_subtasks": 4,
+                    })
             if progress:
+                done_count = len(current_tasks) + len(generated)
+                done_hours = used_hours + sum(float(x["estimated_hours"]) for x in generated)
                 progress(
-                    f"Готово · {topic} · добавлено {len(generated)}/{needed} · "
-                    f"источник {parent_index}/{len(global_tasks)}"
+                    f"Тема {parent_index}/{len(selected_sources)} завершена · добавлено по теме {added_for_parent} · "
+                    f"дневной список {done_count}/{max_daily_tasks} · {done_hours:.2f}/{hours_per_day:.2f} ч"
                 )
 
         if generated:
@@ -326,7 +400,10 @@ class Planner:
         plan["ai_error"] = "; ".join(ai_errors) if ai_errors else None
         plan["added"] = len(generated)
         plan["source_topics_checked"] = topics_processed
-        plan["source_topics_selected"] = len(global_tasks)
+        plan["source_topics_selected"] = len(selected_sources)
+        plan["source_analysis"] = source_analysis
+        plan["daily_hours_limit"] = hours_per_day
+        plan["daily_task_limit"] = max_daily_tasks
         return plan
 
     def _weekly_task_ids_with_daily_history(self, weekly_tasks: list[dict[str, Any]]) -> set[int]:

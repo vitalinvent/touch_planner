@@ -69,9 +69,9 @@ class SettingsDialog(QDialog):
         self.font_size = self._spin(settings, "task_font_size", 10, 42, 20)
         self.covered = self._spin(settings, "covered_threshold", 50, 100, 90)
         self.match = self._spin(settings, "semantic_match_threshold", 40, 100, 75)
-        self.minimum = self._spin(settings, "daily_min_tasks", 1, 100, 24)
-        self.steps = self._spin(settings, "daily_steps_per_global", 1, 8, 2)
-        self.daily_sources = self._spin(settings, "daily_source_limit", 1, 100, 12)
+        self.minimum = self._spin(settings, "daily_min_tasks", 4, 100, 24)
+        self.steps = self._spin(settings, "daily_steps_per_global", 1, 12, 8)
+        self.daily_sources = self._spin(settings, "daily_source_limit", 4, 100, 4)
         self.top_height = self._spin(settings, "top_button_height", 44, 180, 72)
         self.global_item_height = self._spin(settings, "global_item_height", 25, 180, 35)
         self.daily_item_height = self._spin(settings, "daily_item_height", 25, 180, 35)
@@ -82,13 +82,13 @@ class SettingsDialog(QDialog):
         self.ai_task_check = QCheckBox("Разрешить нейросети проверять покрытие и штрафные задачи")
         self.ai_task_check.setChecked(bool(settings.get("ai_task_check_enabled", True)))
         fields = [
-            ("Часов на день", self.hours),
+            ("Часов по умолчанию в день", self.hours),
             ("Размер текста задач", self.font_size),
             ("Порог покрытия глобальной темы, %", self.covered),
             ("Порог смыслового совпадения, %", self.match),
-            ("Минимум задач в дневном списке", self.minimum),
-            ("Подзадач от одной глобальной темы", self.steps),
-            ("Глобальных тем для дневной декомпозиции за цикл", self.daily_sources),
+            ("Максимум задач в дневном списке", self.minimum),
+            ("Максимум дневных шагов от одной глобальной темы (AI выбирает количество)", self.steps),
+            ("Глобальных тем для дневной декомпозиции (минимум 4)", self.daily_sources),
             ("Высота верхних кнопок, px", self.top_height),
             ("Высота строк общего списка, px", self.global_item_height),
             ("Высота строк дневного списка, px", self.daily_item_height),
@@ -100,9 +100,10 @@ class SettingsDialog(QDialog):
         form.addRow("Поиск", self.search_enabled)
         form.addRow("AI-проверка задач", self.ai_task_check)
         note = QLabel(
-            "Списки занимают всю доступную площадь. Высота строки задаётся как минимум: "
-            "длинный текст может занять несколько строк. Дневной список дозаполняется "
-            "нейросетью до указанного минимума либо до исчерпания дневного лимита часов."
+            "Нейросеть оценивает каждую исходную тему: сложность 1–5, полные часы на освоение "
+            "и общее число подзадач. Затем выбирает конкретные дневные действия в пределах "
+            "лимита часов для выбранного дня и максимального числа задач. Если лимит задач или "
+            "часов достигнут, новые действия не добавляются."
         )
         note.setWordWrap(True)
         note.setObjectName("settingsNote")
@@ -122,6 +123,7 @@ class SettingsDialog(QDialog):
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.temp = self._double(settings, "temperature", 0, 2, 0.05, 0.25)
         self.timeout = self._spin(settings, "timeout", 20, 900, 180)
+        self.daily_tokens = self._spin(settings, "daily_max_tokens", 256, 8192, 2048)
         self.thinking = QCheckBox("Включить thinking для обычных AI-задач")
         self.thinking.setChecked(bool(settings.get("thinking", False)))
         self.compare_mode = QComboBox()
@@ -141,6 +143,7 @@ class SettingsDialog(QDialog):
             ("Провайдер", self.provider), ("Base URL", self.base_url),
             ("Модель", self.model), ("API key", self.api_key),
             ("Temperature", self.temp), ("Тайм-аут, сек.", self.timeout),
+            ("Максимум токенов ответа для дневного AI-планирования", self.daily_tokens),
             ("Режим рассуждения", self.thinking),
             ("Режим интеллектуального сравнения", self.compare_mode),
             ("Кандидатов после локального поиска", self.compare_candidates),
@@ -167,9 +170,20 @@ class SettingsDialog(QDialog):
         schedule_form.setVerticalSpacing(12)
         self.day_time = self._time(settings.get("daily_time", "00:10"))
         self.penalty_time = self._time(settings.get("penalty_time", "23:30"))
+        configured_weekday_hours = settings.get("weekday_hours", [settings.get("hours_per_day", 2.0)] * 7)
+        if not isinstance(configured_weekday_hours, (list, tuple)) or len(configured_weekday_hours) != 7:
+            configured_weekday_hours = [settings.get("hours_per_day", 2.0)] * 7
+        self.weekday_hour_controls: list[QDoubleSpinBox] = []
+        for day_index, day_name in enumerate(WEEKDAY_NAMES):
+            control = self._double(
+                {"value": configured_weekday_hours[day_index]}, "value", 0.25, 16, 0.25, 2.0
+            )
+            self.weekday_hour_controls.append(control)
+            schedule_form.addRow(f"Часов на {day_name.lower()}", control)
         schedule_form.addRow("Ежедневное время декомпозиции общего плана в дневной", self.day_time)
         schedule_form.addRow("Время проверки покрытия и штрафов", self.penalty_time)
-        sched_note = QLabel("Циклы выполняются, пока приложение запущено. Время берётся из системных часов компьютера.")
+        sched_note = QLabel("Для каждого дня недели задаётся свой бюджет часов. Недельная генерация не используется: "
+                            "ежедневный план строится напрямую из общего списка. Циклы выполняются, пока приложение запущено.")
         sched_note.setWordWrap(True)
         sched_note.setObjectName("settingsNote")
         schedule_form.addRow(sched_note)
@@ -317,6 +331,7 @@ class SettingsDialog(QDialog):
     def values(self) -> dict[str, Any]:
         values = {
             "hours_per_day": self.hours.value(),
+            "weekday_hours": [control.value() for control in self.weekday_hour_controls],
             "task_font_size": self.font_size.value(), "covered_threshold": self.covered.value(),
             "semantic_match_threshold": self.match.value(), "daily_min_tasks": self.minimum.value(),
             "daily_steps_per_global": self.steps.value(), "daily_source_limit": self.daily_sources.value(),
@@ -333,7 +348,8 @@ class SettingsDialog(QDialog):
             "provider": self.provider.currentData(),
             "base_url": self.base_url.text().strip(), "model": self.model.text().strip(),
             "api_key": self.api_key.text().strip(), "temperature": self.temp.value(),
-            "timeout": self.timeout.value(), "thinking": self.thinking.isChecked(),
+            "timeout": self.timeout.value(), "daily_max_tokens": self.daily_tokens.value(),
+            "thinking": self.thinking.isChecked(),
             "daily_time": self.day_time.time().toString("HH:mm"),
             "penalty_time": self.penalty_time.time().toString("HH:mm"),
         }
@@ -567,7 +583,14 @@ class GlobalPlanView(QFrame):
                 f"background:{coverage_color(pct)}; color:#f2f4ef; border:{border}; "
                 "border-radius:6px; padding:5px 9px;"
             )
-            label.setToolTip(text)
+            detail_parts = [text]
+            if int(row.get("difficulty", 0) or 0) > 0:
+                detail_parts.append(
+                    f"AI-оценка: сложность {int(row['difficulty'])}/5 · "
+                    f"полное освоение ~{float(row.get('estimated_hours', 0)):.1f} ч · "
+                    f"подзадач {int(row.get('planned_subtasks', 0) or 0)}"
+                )
+            label.setToolTip("\n".join(detail_parts))
             label.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
             label.installEventFilter(self.drag_filter)
             self.items_layout.addWidget(label)
@@ -967,12 +990,22 @@ class MainWindow(QMainWindow):
             self.penalty_footer.set_status(f"{label} · ошибка AI: {result['ai_error']}")
         else:
             self.daily_btn.setToolTip(label)
-            if isinstance(result, dict) and result.get("added") is not None and "source_topics_checked" in result:
+            if isinstance(result, dict) and "source_topics_checked" in result:
+                scores = result.get("source_analysis", [])
+                score_summary = "; ".join(
+                    f"{x.get('topic', 'тема')}: сл. {x.get('difficulty', 0)}/5, "
+                    f"~{float(x.get('estimated_total_hours', 0)):.1f} ч, "
+                    f"{x.get('planned_subtasks', 0)} шагов"
+                    for x in scores
+                )
+                plan_tasks = result.get("tasks", [])
+                plan_hours = sum(float(x.get("estimated_hours", 0.25)) for x in plan_tasks)
                 self.penalty_footer.set_status(
-                    f"Дневной план готов · добавлено {result.get('added', 0)} · "
-                    f"проверено исходных тем {result.get('source_topics_checked', 0)}/"
-                    f"{result.get('source_topics_selected', 0)} · "
-                    f"всего задач {len(result.get('tasks', []))}"
+                    f"Дневной план · добавлено {result.get('added', 0)} · "
+                    f"источников {result.get('source_topics_checked', 0)}/{result.get('source_topics_selected', 0)} · "
+                    f"задач {len(plan_tasks)}/{result.get('daily_task_limit', 0)} · "
+                    f"{plan_hours:.2f}/{float(result.get('daily_hours_limit', 0)):.2f} ч · "
+                    f"AI: {score_summary or 'оценок нет'}"
                 )
         if label == "Интеллектуальная загрузка CSV":
             summary = (

@@ -128,6 +128,8 @@ class WebPlannerTests(unittest.TestCase):
                 conn.request("POST", "/api/settings", json.dumps({
                     "search_prefix": "разбери ", "web_port": 8765,
                     "task_search_enabled": False, "ai_task_check_enabled": False,
+                    "daily_source_limit": 4, "daily_steps_per_global": 8,
+                    "weekday_hours": [1.0, 1.5, 2.0, 2.5, 3.0, 0.5, 0.75],
                 }), {"Content-Type": "application/json", "Cookie": cookie})
                 settings_response = conn.getresponse()
                 settings_result = json.loads(settings_response.read().decode("utf-8"))
@@ -136,6 +138,8 @@ class WebPlannerTests(unittest.TestCase):
                 self.assertEqual(db.get_settings()["search_prefix"], "разбери ")
                 self.assertFalse(db.get_settings()["task_search_enabled"])
                 self.assertFalse(db.get_settings()["ai_task_check_enabled"])
+                self.assertEqual(db.get_settings()["weekday_hours"], [1.0, 1.5, 2.0, 2.5, 3.0, 0.5, 0.75])
+                self.assertEqual(db.get_settings()["daily_source_limit"], 4)
                 conn.request("POST", "/api/import", "{}", {"Content-Type": "application/json", "Cookie": cookie})
                 removed_upload = conn.getresponse()
                 self.assertEqual(removed_upload.status, 404)
