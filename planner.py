@@ -8,7 +8,6 @@ from typing import Any
 
 from ai_client import AIClient, AIError
 from database import Database
-from event_log import log_event
 
 
 WEEKDAY_NAMES = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
@@ -176,45 +175,30 @@ class Planner:
             return existing
 
         parents_in_day = {str(x.get("global_task_id")) for x in current_tasks if x.get("global_task_id")}
-        daily_parent_limit = max(1, min(100, int(settings.get("daily_global_batch", 12))))
         global_tasks = [
             x for x in self.db.global_tasks()
-            if float(x.get("coverage_pct", 0)) < threshold
-            and str(x["id"]) not in parents_in_day
-            and not str(x.get("child_task_ids") or "").strip()
-        ][:daily_parent_limit]
+            if float(x.get("coverage_pct", 0)) < threshold and str(x["id"]) not in parents_in_day
+        ]
         generated: list[dict[str, Any]] = []
         ai_errors: list[str] = []
-        client = self._client()
-        if progress is not None and hasattr(client, "trace"):
-            client.trace = progress
         completed_texts = [x["text"] for x in self.db.completed_materials(limit=150)]
         needed = max(0, minimum - len(current_tasks))
 
-        # The daily batch is deliberately bounded (12 parents by default), not a scan of the full global plan.
-        if progress:
-            progress(
-                f"Дневное заполнение · модель {settings.get('model', '—')} · "
-                f"часов {hours_per_day:g} · тем за цикл {daily_parent_limit} · "
-                f"шагов на тему {steps_per_global} · целевой минимум {minimum} · "
-                f"выбрано тем {len(global_tasks)}"
-            )
+        # Query the model once per global topic, not with a large undifferentiated batch.
         for parent_index, parent in enumerate(global_tasks, start=1):
             if len(generated) >= needed or available_hours - sum(x["estimated_hours"] for x in generated) <= 0.001:
                 break
             if progress:
                 progress(
                     f"Декомпозиция дня: добавлено {len(generated)}/{needed} · "
-                    f"глобальная тема {parent_index}/{len(global_tasks)} · ID {parent['id']} · "
-                    f"{str(parent['text'])[:110]}"
+                    f"глобальная тема {parent_index}/{len(global_tasks)}"
                 )
             parent_generated_before = len(generated)
             prior_children = self.db.global_child_materials(str(parent["id"]))
             prior_texts = [x["text"] for x in prior_children]
             remaining = needed - len(generated)
             requested_steps = min(steps_per_global, remaining)
-            free_before_parent = max(0.0, available_hours - sum(x["estimated_hours"] for x in generated))
-            per_step_budget = max(0.05, free_before_parent / max(1, remaining))
+            per_step_budget = max(0.05, available_hours / max(1, remaining))
             prompt = (
                 f"Глобальная задача: {parent['text']}\n"
                 f"ID глобальной задачи: {parent['id']}\n"
@@ -227,7 +211,7 @@ class Planner:
                 + self._json(completed_texts[-80:])
             )
             try:
-                result = client.chat_json(
+                result = self._client().chat_json(
                     """Ты декомпозируешь ОДНУ глобальную учебную задачу на конкретные действия.
 Верни только JSON без Markdown: {"tasks":[{"text":"короткий конкретный шаг","estimated_hours":0.1}]}.
 Создай указанное число небольших, проверяемых шагов: прочитать небольшой раздел, разобраться с конкретным механизмом, написать или запустить пример, проверить результат, ответить на контрольные вопросы.
@@ -247,12 +231,12 @@ class Planner:
                     except (TypeError, ValueError):
                         estimate = per_step_budget
                     estimate = max(0.05, min(1.0, estimate, per_step_budget * 1.5))
-                    if any(local_similarity(text, x) >= 0.88 for x in prior_texts + [y["text"] for y in generated if str(y.get("global_task_id")) == str(parent["id"])]):
+                    if any(local_similarity(text, x) >= 0.88 for x in prior_texts + [y["text"] for y in generated]):
                         continue
                     free = available_hours - sum(x["estimated_hours"] for x in generated)
-                    if free < 0.049:
+                    if free < 0.05:
                         break
-                    estimate = min(estimate, free, per_step_budget)
+                    estimate = min(estimate, free)
                     generated.append({"global_task_id": str(parent["id"]), "text": text, "estimated_hours": estimate})
                     accepted += 1
                     if accepted >= requested_steps or len(generated) >= needed:
@@ -277,7 +261,7 @@ class Planner:
                     free = available_hours - sum(x["estimated_hours"] for x in generated)
                     if free < 0.05:
                         break
-                    if any(local_similarity(text, x) >= 0.88 for x in prior_texts + [y["text"] for y in generated if str(y.get("global_task_id")) == str(parent["id"])]):
+                    if any(local_similarity(text, x) >= 0.88 for x in prior_texts + [y["text"] for y in generated]):
                         continue
                     estimate = min(per_step_budget, free)
                     generated.append({"global_task_id": str(parent["id"]), "text": text, "estimated_hours": estimate})
@@ -285,8 +269,7 @@ class Planner:
             if progress:
                 progress(
                     f"Декомпозиция дня: добавлено {len(generated)}/{needed} · "
-                    f"завершена тема {parent_index}/{len(global_tasks)} · "
-                    f"принято шагов от темы: {created_for_parent}/{requested_steps}"
+                    f"завершена тема {parent_index}/{len(global_tasks)}"
                 )
 
         if generated:
@@ -328,87 +311,84 @@ class Planner:
         return result
 
     def intelligent_import(self, tasks: list[str], progress=None) -> dict[str, Any]:
-        """Import CSV rows after AI checks only the strongest lexical candidates."""
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        settings = self._settings()
-        mode = str(settings.get("ai_compare_mode", "balanced"))
-        mode_defaults = {"accurate": 30, "balanced": 10, "fast": 5}
-        candidate_limit = max(1, min(100, int(settings.get("ai_compare_candidates", mode_defaults.get(mode, 10)))))
-        if mode in mode_defaults and "ai_compare_candidates" not in settings:
-            candidate_limit = mode_defaults[mode]
-        batch_size = max(1, min(20, int(settings.get("ai_compare_batch_size", 5))))
-        workers = max(1, min(8, int(settings.get("ai_compare_parallel", 2))))
-        incoming = [str(x).strip() for x in tasks if str(x).strip()]
+        """Append only CSV rows with no semantic overlap with any existing global row.
+
+        Each candidate is compared with existing rows one pair at a time through
+        the configured model. If the model fails, import stops safely; the rows
+        already accepted remain in the database and the rest can be retried.
+        """
+        incoming = [str(value).strip() for value in tasks if str(value).strip()]
         existing = self.db.global_tasks()
-        total = len(incoming)
         added = duplicates = processed = comparisons = 0
         ai_error = None
-        system_prompt = """Ты проверяешь смысловое пересечение двух учебных задач.
+        total = len(incoming)
+        system_prompt = """Ты проверяешь пересечение двух учебных задач. Сравнивай смысл, а не только слова.
 Считай overlap=true, если задачи по существу дублируют друг друга, одна уже покрывает содержание другой,
-или описывают один конкретный материал/навык. Разные дополняющие разделы одной большой темы — overlap=false.
-Верни только JSON: {"overlap": true или false, "reason": "краткая причина"}."""
-        client = self._client()
-        if progress is not None and hasattr(client, "trace"):
-            client.trace = progress
-        if progress:
-            progress(f"Импорт AI · режим={mode} · кандидатов={candidate_limit} · пакет CSV={batch_size} · параллельно={workers} · thinking={'вкл' if settings.get('thinking') else 'выкл'} · max_tokens={settings.get('ai_max_tokens', 512)}")
-
-        def compare(candidate: str, row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-            result = client.chat_json(system_prompt,
-                "Задача из CSV:\n" + candidate + "\n\nУже существующая задача ID "
-                + str(row["id"]) + ":\n" + str(row["text"])
-                + "\n\nЕсть ли смысловое пересечение?")
-            if not isinstance(result, dict) or "overlap" not in result:
-                raise ValueError("Ответ AI без обязательного поля overlap")
-            value = result["overlap"]
-            if isinstance(value, str):
-                value = value.strip().casefold() in {"1", "true", "yes", "да"}
-            if not isinstance(value, bool):
-                raise ValueError(f"Некорректное overlap: {value!r}")
-            return row, {"overlap": value, "reason": str(result.get("reason", ""))}
-
+или они описывают один и тот же конкретный учебный материал/навык. Если это разные, дополняющие друг друга
+разделы одной большой темы — overlap=false. Не считай одинаковое название широкой темы достаточным основанием:
+сравнивай именно конкретное содержание. Верни только JSON: {"overlap": true или false, "reason": "краткая причина"}."""
         try:
-            for batch_start in range(0, total, batch_size):
-                batch = incoming[batch_start:batch_start + batch_size]
-                for offset, candidate in enumerate(batch):
-                    csv_index = batch_start + offset + 1
-                    ranked = sorted(existing, key=lambda row: local_similarity(candidate, str(row["text"])), reverse=True)
-                    candidates = ranked[:candidate_limit]
+            client = self._client()
+            for incoming_index, candidate in enumerate(incoming, start=1):
+                matched = False
+                # Compare against the full current list, including earlier rows
+                # accepted from this same CSV.
+                for existing_index, row in enumerate(existing, start=1):
                     if progress:
-                        progress(f"AI-сравнение · CSV {csv_index}/{total} · кандидатов {len(candidates)} · добавлено {added} · пакет {batch_start//batch_size+1}")
-                    matched = False
-                    # Run a bounded number of independent comparisons concurrently; consume in stable order.
-                    with ThreadPoolExecutor(max_workers=workers) as pool:
-                        future_positions = {pool.submit(compare, candidate, row): (position, row)
-                                             for position, row in enumerate(candidates, start=1)}
-                        for future in as_completed(future_positions):
-                            row, answer = future.result()
-                            position, _ = future_positions[future]
-                            comparisons += 1
-                            if progress:
-                                progress(f"CSV {csv_index}/{total} · общий список {position}/{len(candidates)} · ID {row['id']} · overlap={answer['overlap']} · {answer['reason'][:100]}")
-                            if answer["overlap"]:
-                                matched = True
-                                duplicates += 1
-                                for pending in future_positions:
-                                    if not pending.done():
-                                        pending.cancel()
-                                break
-                    if not matched:
-                        inserted = self.db.import_global_tasks([candidate], replace=False)
-                        if inserted:
-                            added += inserted
-                            existing = self.db.global_tasks()
+                        progress(
+                            f"Интеллектуальный импорт: добавлено {added} · осталось {total - processed} · "
+                            f"общий список {existing_index}/{len(existing)} ↔ CSV {incoming_index}/{total}"
+                        )
+                    comparisons += 1
+                    result = client.chat_json(
+                        system_prompt,
+                        "Задача из CSV:\n" + candidate + "\n\nУже существующая общая задача "
+                        f"(позиция {existing_index}, ID {row['id']}):\n" + str(row['text'])
+                        + "\n\nОпредели, пересекается ли содержание этих задач.",
+                    )
+                    if not isinstance(result, dict) or "overlap" not in result:
+                        raise ValueError("Модель вернула некорректный ответ сравнения: отсутствует поле overlap")
+                    overlap_value = result.get("overlap")
+                    if isinstance(overlap_value, str):
+                        normalized_overlap = overlap_value.strip().casefold()
+                        if normalized_overlap in {"1", "true", "yes", "да"}:
+                            overlap_value = True
+                        elif normalized_overlap in {"0", "false", "no", "нет"}:
+                            overlap_value = False
                         else:
-                            duplicates += 1
-                    processed += 1
-                    if progress:
-                        progress(f"Интеллектуальный импорт · добавлено {added} · пропущено {duplicates} · обработано {processed}/{total} · осталось {total-processed}")
+                            raise ValueError(f"Модель вернула неоднозначное значение overlap: {overlap_value!r}")
+                    elif isinstance(overlap_value, (int, float)) and overlap_value in (0, 1):
+                        overlap_value = bool(overlap_value)
+                    elif not isinstance(overlap_value, bool):
+                        raise ValueError("Модель вернула некорректное значение overlap")
+                    if overlap_value:
+                        matched = True
+                        duplicates += 1
+                        break
+                if not matched:
+                    inserted = self.db.import_global_tasks([candidate], replace=False)
+                    if inserted:
+                        added += inserted
+                        # The new row participates in comparison for later CSV rows.
+                        existing = self.db.global_tasks()
+                    else:
+                        duplicates += 1
+                processed += 1
+                if progress:
+                    progress(
+                        f"Интеллектуальный импорт: добавлено {added} · осталось {total - processed} · "
+                        f"обработано {processed}/{total}"
+                    )
         except Exception as exc:
             ai_error = str(exc)
-            log_event("intelligent import stopped", error=ai_error, processed=processed, added=added)
-        return {"added": added, "duplicates": duplicates, "processed": processed,
-                "remaining": total-processed, "comparisons": comparisons, "ai_error": ai_error}
+        return {
+            "added": added,
+            "duplicates": duplicates,
+            "processed": processed,
+            "remaining": total - processed,
+            "comparisons": comparisons,
+            "ai_error": ai_error,
+        }
 
     def refresh_global_coverage(self) -> dict[str, Any]:
         self.db.refresh_child_coverage()

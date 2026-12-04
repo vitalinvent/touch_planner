@@ -5,7 +5,6 @@ import re
 from typing import Any
 
 import requests
-from event_log import log_event
 
 
 class AIError(RuntimeError):
@@ -21,26 +20,15 @@ class AIClient:
         self.api_key = str(settings.get("api_key", "")).strip()
         self.timeout = int(settings.get("timeout", 180))
         self.temperature = float(settings.get("temperature", 0.25))
-        self.max_tokens = max(64, int(settings.get("ai_max_tokens", 512)))
-        self.trace = None
 
     def chat_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
         if not self.model:
             raise AIError("Не указана модель")
-        log_event("AI request", provider=self.provider, model=self.model,
-                  system_prompt=system_prompt[:5000], user_prompt=user_prompt[:12000])
-        if self.trace:
-            self.trace(f"AI → запрос · {self.model} · thinking={'вкл' if self.settings.get('thinking') else 'выкл'} · tokens={self.max_tokens} · {user_prompt[:220].replace(chr(10), ' ')}")
         if self.provider == "ollama":
             raw = self._ollama(system_prompt, user_prompt)
         else:
             raw = self._openai_compatible(system_prompt, user_prompt)
-        parsed = self._parse_json(raw)
-        log_event("AI response", provider=self.provider, model=self.model,
-                  raw_response=raw[:12000], parsed_response=parsed)
-        if self.trace:
-            self.trace(f"AI ← ответ · {str(raw)[:360].replace(chr(10), ' ')}")
-        return parsed
+        return self._parse_json(raw)
 
     def _ollama(self, system_prompt: str, user_prompt: str) -> str:
         url = self.base_url
@@ -54,7 +42,7 @@ class AIClient:
             ],
             "stream": False,
             "format": "json",
-            "options": {"temperature": self.temperature, "num_predict": self.max_tokens},
+            "options": {"temperature": self.temperature},
         }
         # Ollama's `think` field is supported by newer versions/models. If it is
         # ignored by an older version, the JSON-format constraint still applies.
@@ -90,7 +78,6 @@ class AIClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
             "response_format": {"type": "json_object"},
         }
         try:
