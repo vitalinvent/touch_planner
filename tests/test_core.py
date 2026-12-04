@@ -46,11 +46,12 @@ class SemanticImportFakeAI:
 
     def chat_json(self, system_prompt, user_prompt):
         self.calls.append(user_prompt)
-        import re
-        candidate = user_prompt.split("Задача из CSV:\n", 1)[1].split("\n\nУже существующая", 1)[0].casefold()
-        existing = user_prompt.split("\n\nУже существующая", 1)[1].split(":\n", 1)[1].split("\n\nОпредели", 1)[0].casefold()
-        overlap = ("threading" in candidate and "threading" in existing)
-        return {"overlap": overlap, "reason": "same subject" if overlap else "different material"}
+        import json, re
+        candidate = user_prompt.split("Новая задача CSV (", 1)[1].split("):", 1)[1].split("\n\nПакет кандидатов", 1)[0].casefold()
+        match = re.search(r"Пакет кандидатов \d+:\n(\[.*?\])\nПроверь", user_prompt, re.S)
+        rows = json.loads(match.group(1)) if match else []
+        overlap_ids = [row["id"] for row in rows if "threading" in candidate and "threading" in row["text"].casefold()]
+        return {"overlap_ids": overlap_ids, "reasons": []}
 
 
 class DecompositionTrackingAI(FakeAI):
@@ -140,6 +141,33 @@ class PlannerCoreTests(unittest.TestCase):
         for task in daily["tasks"]:
             parent = next(x for x in self.db.global_tasks() if x["id"] == task["global_task_id"])
             self.assertIn(str(task["id"]), parent["child_task_ids"].split(","))
+
+    def test_daily_decomposition_only_uses_first_twelve_available_global_topics(self):
+        db = Database(Path(self.temp.name) / "daily-first-twelve.sqlite3")
+        db.set_settings({"daily_min_tasks": 24, "daily_steps_per_global": 2,
+                         "daily_source_limit": 12, "hours_per_day": 8.0})
+        db.import_global_tasks([f"Topic {i:02d} · Description of topic {i:02d}" for i in range(1, 21)], replace=True)
+        planner = Planner(db)
+        planner._client = lambda: DecompositionTrackingAI()
+        daily = planner.generate_daily(date(2026, 12, 4))
+        self.assertEqual(daily["added"], 24)
+        self.assertEqual(daily["source_topics_checked"], 12)
+        allowed = {str(x["id"]) for x in db.global_tasks()[:12]}
+        self.assertEqual({str(x["global_task_id"]) for x in daily["tasks"]}, allowed)
+        self.assertTrue(all(":" in x["text"] and x["text"].split(":", 1)[0].startswith("Topic") for x in daily["tasks"]))
+
+    def test_daily_decomposition_progress_reports_source_slice_not_whole_global_count(self):
+        db = Database(Path(self.temp.name) / "daily-progress.sqlite3")
+        db.set_settings({"daily_min_tasks": 2, "daily_steps_per_global": 2, "daily_source_limit": 12})
+        db.import_global_tasks([f"Topic {i}" for i in range(1, 40)], replace=True)
+        planner = Planner(db)
+        planner._client = lambda: DecompositionTrackingAI()
+        updates = []
+        daily = planner.generate_daily(date(2026, 12, 4), progress=updates.append)
+        self.assertTrue(any("источников выбрано 12" in item for item in updates))
+        self.assertTrue(any("источник 1/12" in item for item in updates))
+        self.assertEqual(daily["source_topics_checked"], 1)
+        self.assertEqual(daily["source_topics_selected"], 12)
 
     def test_penalty_count_is_incremented_once_for_previous_day(self):
         today = date.today().isoformat()
@@ -266,8 +294,27 @@ class PlannerCoreTests(unittest.TestCase):
         self.assertEqual(result["duplicates"], 1)
         self.assertEqual(result["remaining"], 0)
         self.assertEqual(rows[-1]["text"], "Практика Kubernetes networking")
-        self.assertEqual(len(fake.calls), 3)
-        self.assertTrue(any("общий список 2/2" in text for text in updates))
+        self.assertEqual(len(fake.calls), 2)
+        self.assertTrue(any("кандидатов 2/2" in text for text in updates))
+        self.assertEqual(result["settings"]["mode"], "balanced")
+
+    def test_intelligent_import_uses_configured_candidate_batch_and_speed_settings(self):
+        db = Database(Path(self.temp.name) / "intelligent-speed.sqlite3")
+        db.set_settings({"compare_mode": "fast", "compare_candidates": 5,
+                         "compare_batch_size": 2, "compare_parallel": 3,
+                         "compare_thinking": False, "compare_max_tokens": 256,
+                         "compare_timeout": 55})
+        db.import_global_tasks([f"Existing topic {i}" for i in range(8)], replace=True)
+        planner = Planner(db)
+        fake = SemanticImportFakeAI()
+        planner._client = lambda: fake
+        result = planner.intelligent_import(["A new and distinct incoming topic"])
+        self.assertEqual(result["settings"]["mode"], "fast")
+        self.assertEqual(result["settings"]["candidates"], 5)
+        self.assertEqual(result["settings"]["batch_size"], 2)
+        self.assertEqual(result["settings"]["parallel"], 3)
+        self.assertEqual(result["settings"]["timeout"], 55)
+        self.assertEqual(len(fake.calls), 3)  # five candidates split into 2+2+1
 
     def test_intelligent_import_stops_safely_if_model_fails(self):
         db = Database(Path(self.temp.name) / "intelligent-fail.sqlite3")

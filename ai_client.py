@@ -20,6 +20,7 @@ class AIClient:
         self.api_key = str(settings.get("api_key", "")).strip()
         self.timeout = int(settings.get("timeout", 180))
         self.temperature = float(settings.get("temperature", 0.25))
+        self.max_tokens = max(64, int(settings.get("max_tokens", settings.get("compare_max_tokens", 384))))
 
     def chat_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
         if not self.model:
@@ -42,7 +43,7 @@ class AIClient:
             ],
             "stream": False,
             "format": "json",
-            "options": {"temperature": self.temperature},
+            "options": {"temperature": self.temperature, "num_predict": self.max_tokens},
         }
         # Ollama's `think` field is supported by newer versions/models. If it is
         # ignored by an older version, the JSON-format constraint still applies.
@@ -78,6 +79,7 @@ class AIClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
             "response_format": {"type": "json_object"},
         }
         try:

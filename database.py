@@ -31,6 +31,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "web_password": "planner123",
     "daily_min_tasks": 24,
     "daily_steps_per_global": 2,
+    "daily_source_limit": 12,
+    # Intelligent CSV comparison performance controls
+    "compare_mode": "balanced",
+    "compare_candidates": 10,
+    "compare_batch_size": 3,
+    "compare_parallel": 2,
+    "compare_thinking": False,
+    "compare_max_tokens": 384,
+    "compare_timeout": 120,
     "covered_threshold": 90,
     "semantic_match_threshold": 75,
     # AI connection

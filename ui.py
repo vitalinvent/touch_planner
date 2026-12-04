@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QUrl
 
 from database import Database
-from planner import Planner, WEEKDAY_NAMES, week_start_for
+from planner import Planner, WEEKDAY_NAMES
 from event_log import log_event
 from web_server import create_server, local_lan_ip
 
@@ -66,12 +66,12 @@ class SettingsDialog(QDialog):
         form.setVerticalSpacing(12)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.hours = self._double(settings, "hours_per_day", 0.25, 16, 0.25, 2)
-        self.days = self._spin(settings, "days_per_week", 1, 7, 7)
         self.font_size = self._spin(settings, "task_font_size", 10, 42, 20)
         self.covered = self._spin(settings, "covered_threshold", 50, 100, 90)
         self.match = self._spin(settings, "semantic_match_threshold", 40, 100, 75)
         self.minimum = self._spin(settings, "daily_min_tasks", 1, 100, 24)
         self.steps = self._spin(settings, "daily_steps_per_global", 1, 8, 2)
+        self.daily_sources = self._spin(settings, "daily_source_limit", 1, 100, 12)
         self.top_height = self._spin(settings, "top_button_height", 44, 180, 72)
         self.global_item_height = self._spin(settings, "global_item_height", 25, 180, 35)
         self.daily_item_height = self._spin(settings, "daily_item_height", 25, 180, 35)
@@ -83,12 +83,12 @@ class SettingsDialog(QDialog):
         self.ai_task_check.setChecked(bool(settings.get("ai_task_check_enabled", True)))
         fields = [
             ("Часов на день", self.hours),
-            ("Дней планирования в неделю", self.days),
             ("Размер текста задач", self.font_size),
             ("Порог покрытия глобальной темы, %", self.covered),
             ("Порог смыслового совпадения, %", self.match),
             ("Минимум задач в дневном списке", self.minimum),
             ("Подзадач от одной глобальной темы", self.steps),
+            ("Глобальных тем для дневной декомпозиции за цикл", self.daily_sources),
             ("Высота верхних кнопок, px", self.top_height),
             ("Высота строк общего списка, px", self.global_item_height),
             ("Высота строк дневного списка, px", self.daily_item_height),
@@ -122,18 +122,40 @@ class SettingsDialog(QDialog):
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.temp = self._double(settings, "temperature", 0, 2, 0.05, 0.25)
         self.timeout = self._spin(settings, "timeout", 20, 900, 180)
-        self.thinking = QCheckBox("Включить thinking")
+        self.thinking = QCheckBox("Включить thinking для обычных AI-задач")
         self.thinking.setChecked(bool(settings.get("thinking", False)))
+        self.compare_mode = QComboBox()
+        self.compare_mode.addItem("Точный", "exact")
+        self.compare_mode.addItem("Сбалансированный", "balanced")
+        self.compare_mode.addItem("Быстрый", "fast")
+        self.compare_mode.setCurrentIndex(max(0, self.compare_mode.findData(settings.get("compare_mode", "balanced"))))
+        self.compare_candidates = self._spin(settings, "compare_candidates", 5, 50, 10)
+        self.compare_batch = self._spin(settings, "compare_batch_size", 1, 10, 3)
+        self.compare_parallel = self._spin(settings, "compare_parallel", 1, 4, 2)
+        self.compare_thinking = QCheckBox("Thinking при сравнении CSV")
+        self.compare_thinking.setChecked(bool(settings.get("compare_thinking", False)))
+        self.compare_tokens = self._spin(settings, "compare_max_tokens", 128, 2048, 384)
+        self.compare_timeout = self._spin(settings, "compare_timeout", 30, 300, 120)
+        self.compare_mode.currentIndexChanged.connect(self._apply_compare_preset)
         for label, control in [
             ("Провайдер", self.provider), ("Base URL", self.base_url),
             ("Модель", self.model), ("API key", self.api_key),
             ("Temperature", self.temp), ("Тайм-аут, сек.", self.timeout),
             ("Режим рассуждения", self.thinking),
+            ("Режим интеллектуального сравнения", self.compare_mode),
+            ("Кандидатов после локального поиска", self.compare_candidates),
+            ("Задач в одном запросе сравнения", self.compare_batch),
+            ("Параллельных запросов сравнения", self.compare_parallel),
+            ("Максимум токенов ответа сравнения", self.compare_tokens),
+            ("Тайм-аут сравнения, сек.", self.compare_timeout),
+            ("Рассуждение при сравнении", self.compare_thinking),
         ]:
             ai_form.addRow(label, control)
         ai_note = QLabel(
             "Ollama: например http://127.0.0.1:11434. Для OpenAI-compatible укажите сервер с /v1. "
-            "Если модель недоступна, приложение создаст простые резервные шаги локально."
+            "Интеллектуальный импорт сначала локально отбирает наиболее похожие строки, затем AI проверяет их пакетами. "
+            "Быстрый режим сокращает число кандидатов; точный расширяет проверку. Пакетность и параллелизм "
+            "ускоряют обработку, но повышают нагрузку на модель. Thinking и токены сравнения настраиваются отдельно."
         )
         ai_note.setWordWrap(True)
         ai_note.setObjectName("settingsNote")
@@ -143,16 +165,9 @@ class SettingsDialog(QDialog):
         schedule = QWidget()
         schedule_form = QFormLayout(schedule)
         schedule_form.setVerticalSpacing(12)
-        self.weekday = QComboBox()
-        for i, name in enumerate(WEEKDAY_NAMES):
-            self.weekday.addItem(name, i)
-        self.weekday.setCurrentIndex(max(0, min(6, int(settings.get("weekly_day", 6)))))
-        self.week_time = self._time(settings.get("weekly_time", "21:00"))
         self.day_time = self._time(settings.get("daily_time", "00:10"))
         self.penalty_time = self._time(settings.get("penalty_time", "23:30"))
-        schedule_form.addRow("День недельного цикла", self.weekday)
-        schedule_form.addRow("Время недельного цикла", self.week_time)
-        schedule_form.addRow("Время дополнения дневного списка", self.day_time)
+        schedule_form.addRow("Ежедневное время декомпозиции общего плана в дневной", self.day_time)
         schedule_form.addRow("Время проверки покрытия и штрафов", self.penalty_time)
         sched_note = QLabel("Циклы выполняются, пока приложение запущено. Время берётся из системных часов компьютера.")
         sched_note.setWordWrap(True)
@@ -223,6 +238,20 @@ class SettingsDialog(QDialog):
         root.addLayout(footer)
         self.setStyleSheet(DIALOG_STYLE)
 
+    def _apply_compare_preset(self) -> None:
+        presets = {
+            "exact": (30, 1, 1, True, 768),
+            "balanced": (10, 3, 2, False, 384),
+            "fast": (5, 6, 4, False, 192),
+        }
+        values = presets.get(self.compare_mode.currentData())
+        if values:
+            self.compare_candidates.setValue(values[0])
+            self.compare_batch.setValue(values[1])
+            self.compare_parallel.setValue(values[2])
+            self.compare_thinking.setChecked(values[3])
+            self.compare_tokens.setValue(values[4])
+
     def _validate_and_accept(self) -> None:
         password = self.web_password.text()
         confirmation = self.web_password_confirm.text()
@@ -287,10 +316,15 @@ class SettingsDialog(QDialog):
 
     def values(self) -> dict[str, Any]:
         values = {
-            "hours_per_day": self.hours.value(), "days_per_week": self.days.value(),
+            "hours_per_day": self.hours.value(),
             "task_font_size": self.font_size.value(), "covered_threshold": self.covered.value(),
             "semantic_match_threshold": self.match.value(), "daily_min_tasks": self.minimum.value(),
-            "daily_steps_per_global": self.steps.value(), "top_button_height": self.top_height.value(),
+            "daily_steps_per_global": self.steps.value(), "daily_source_limit": self.daily_sources.value(),
+            "compare_mode": self.compare_mode.currentData(), "compare_candidates": self.compare_candidates.value(),
+            "compare_batch_size": self.compare_batch.value(), "compare_parallel": self.compare_parallel.value(),
+            "compare_thinking": self.compare_thinking.isChecked(), "compare_max_tokens": self.compare_tokens.value(),
+            "compare_timeout": self.compare_timeout.value(),
+            "top_button_height": self.top_height.value(),
             "global_item_height": self.global_item_height.value(), "daily_item_height": self.daily_item_height.value(),
             "penalty_item_height": self.penalty_height.value(), "search_prefix": self.search_prefix.text(),
             "task_search_enabled": self.search_enabled.isChecked(),
@@ -300,8 +334,6 @@ class SettingsDialog(QDialog):
             "base_url": self.base_url.text().strip(), "model": self.model.text().strip(),
             "api_key": self.api_key.text().strip(), "temperature": self.temp.value(),
             "timeout": self.timeout.value(), "thinking": self.thinking.isChecked(),
-            "weekly_day": int(self.weekday.currentData()),
-            "weekly_time": self.week_time.time().toString("HH:mm"),
             "daily_time": self.day_time.time().toString("HH:mm"),
             "penalty_time": self.penalty_time.time().toString("HH:mm"),
         }
@@ -647,7 +679,7 @@ class PenaltyFooter(QFrame):
         root = QHBoxLayout(self)
         root.setContentsMargins(8, 3, 8, 3)
         self.task = QLabel("Штрафных задач нет · готово")
-        self.task.setWordWrap(False)
+        self.task.setWordWrap(True)
         self.task.setObjectName("penaltyText")
         self.task.setMinimumWidth(0)
         self.task.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -663,7 +695,13 @@ class PenaltyFooter(QFrame):
         self.task.setFont(QFont("Sans Serif", max(10, int(font_size * 0.7))))
 
     def set_status(self, text: str) -> None:
-        self.task.setText(str(text))
+        value = str(text)
+        # Keep long operation details readable: move the tail onto a new line.
+        if len(value) > 105 and "\n" not in value:
+            split_at = value.rfind(" · ", 0, 105)
+            if split_at > 25:
+                value = value[:split_at] + "\n" + value[split_at + 3:]
+        self.task.setText(value)
         self.task.setToolTip(str(text))
 
 
@@ -762,7 +800,9 @@ class MainWindow(QMainWindow):
         for btn in (self.csv_btn, self.global_btn, self.daily_btn, self.search_btn, self.settings_btn, self.sync_btn, self.web_btn, self.exit_btn):
             btn.setFixedHeight(height)
             btn.setFont(QFont("Sans Serif", max(11, min(20, int(height * 0.22))), QFont.Weight.DemiBold))
-        self.penalty_footer.setFixedHeight(max(30, int(settings.get("penalty_item_height", 58))))
+        footer_height = max(42, int(settings.get("penalty_item_height", 58)))
+        self.penalty_footer.setMinimumHeight(footer_height)
+        self.penalty_footer.setMaximumHeight(max(footer_height, min(120, footer_height * 2)))
         search_enabled = bool(settings.get("task_search_enabled", True))
         self.search_btn.setEnabled(search_enabled)
         self.search_btn.setToolTip("Открыть Google по тексту задачи" if search_enabled else "Поиск отключён в настройках")
@@ -891,13 +931,15 @@ class MainWindow(QMainWindow):
             return
         today = date.today()
         current = self.db.daily_plan(today.isoformat())
-        minimum = int(self.db.get_settings().get("daily_min_tasks", 24))
-        if current and len(current.get("tasks", [])) >= minimum:
+        if current and current.get("tasks"):
             return
+        def create_initial(report):
+            result = self.planner.generate_daily(today, force=False, progress=report)
+            if result.get("tasks"):
+                self.db.set_settings({"last_daily_run": today.isoformat()})
+            return result
         self._start_job(
-            "Заполнение дневного списка…",
-            lambda report: self.planner.generate_daily(today, force=False, progress=report),
-            with_progress=True,
+            "Первичное заполнение дневного списка…", create_initial, with_progress=True,
         )
 
     def _start_job(self, label: str, func: Callable[..., Any], refresh: bool = True, with_progress: bool = False) -> None:
@@ -925,12 +967,20 @@ class MainWindow(QMainWindow):
             self.penalty_footer.set_status(f"{label} · ошибка AI: {result['ai_error']}")
         else:
             self.daily_btn.setToolTip(label)
+            if isinstance(result, dict) and result.get("added") is not None and "source_topics_checked" in result:
+                self.penalty_footer.set_status(
+                    f"Дневной план готов · добавлено {result.get('added', 0)} · "
+                    f"проверено исходных тем {result.get('source_topics_checked', 0)}/"
+                    f"{result.get('source_topics_selected', 0)} · "
+                    f"всего задач {len(result.get('tasks', []))}"
+                )
         if label == "Интеллектуальная загрузка CSV":
             summary = (
                 f"Добавлено: {result.get('added', 0)}\n"
                 f"Пропущено по смысловому пересечению: {result.get('duplicates', 0)}\n"
                 f"Сравнений выполнено: {result.get('comparisons', 0)}\n"
-                f"Обработано: {result.get('processed', 0)}; осталось: {result.get('remaining', 0)}"
+                f"Обработано: {result.get('processed', 0)}; осталось: {result.get('remaining', 0)}\n"
+                f"Настройки: {result.get('settings', {})}"
             )
             if result.get("ai_error"):
                 summary += "\n\nОстановлено из-за ошибки нейросети: " + str(result["ai_error"])
@@ -947,30 +997,21 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "Ошибка", error)
 
     def ensure_initial_plans(self) -> None:
+        """Create the first daily list immediately; later additions are scheduled once per day."""
         if self._running_jobs or not self.db.global_tasks():
             return
         today = date.today()
-        monday = week_start_for(today)
-        need_week = self.db.weekly_plan(monday.isoformat()) is None
-        existing_day = self.db.daily_plan(today.isoformat())
-        minimum = int(self.db.get_settings().get("daily_min_tasks", 24))
-        need_day = existing_day is None or len(existing_day.get("tasks", [])) < minimum
-        if not (need_week or need_day):
+        existing = self.db.daily_plan(today.isoformat())
+        if existing and existing.get("tasks"):
             return
-
-        def run(report) -> dict[str, Any]:
-            if need_week:
-                report("Подготовка недельного плана…")
-                weekly = self.planner.generate_weekly(monday, force=False)
-            else:
-                weekly = None
-            if need_day:
-                daily = self.planner.generate_daily(today, force=False, progress=report)
-            else:
-                daily = existing_day
-            return {"weekly": weekly, "daily": daily,
-                    "ai_error": (daily or {}).get("ai_error") or (weekly or {}).get("ai_error")}
-        self._start_job("Подготовка планов…", run, with_progress=True)
+        def create_initial(report):
+            result = self.planner.generate_daily(today, force=False, progress=report)
+            if result.get("tasks"):
+                self.db.set_settings({"last_daily_run": today.isoformat()})
+            return result
+        self._start_job(
+            "Первичное заполнение дневного списка…", create_initial, with_progress=True,
+        )
 
     def import_csv(self) -> None:
         if self._running_jobs:
@@ -1143,28 +1184,23 @@ class MainWindow(QMainWindow):
         now = datetime.now()
         today = now.date()
         today_key = today.isoformat()
-        monday = week_start_for(today)
         current_hm = now.strftime("%H:%M")
-        jobs: list[Callable[[], Any]] = []
-        if today.weekday() == int(settings.get("weekly_day", 6)) and current_hm >= str(settings.get("weekly_time", "21:00")):
-            if settings.get("last_weekly_run") != monday.isoformat() and self.db.global_tasks():
-                def weekly_job():
-                    result = self.planner.generate_weekly(monday, force=False)
-                    self.db.set_settings({"last_weekly_run": monday.isoformat()})
-                    return result
-                jobs.append(weekly_job)
+        jobs: list[Callable[[Callable[[str], None]], Any]] = []
         if current_hm >= str(settings.get("daily_time", "00:10")):
             if settings.get("last_daily_run") != today_key and self.db.global_tasks():
-                def daily_job():
-                    result = self.planner.generate_daily(today, force=False)
+                def daily_job(report):
+                    report(f"Ежедневное пополнение · дата {today_key} · прямой выбор из общего списка")
+                    result = self.planner.generate_daily(today, force=True, progress=report)
                     self.db.set_settings({"last_daily_run": today_key})
                     return result
                 jobs.append(daily_job)
         if current_hm >= str(settings.get("penalty_time", "23:30")):
             if settings.get("last_penalty_run") != today_key:
-                def penalty_job():
+                def penalty_job(report):
+                    report("Проверка выполнения дочерних задач и глобального покрытия…")
                     self.db.refresh_child_coverage()
                     coverage = self.planner.refresh_global_coverage()
+                    report("Обновление штрафных задач…")
                     penalties = self.planner.refresh_penalties()
                     self.db.set_settings({"last_penalty_run": today_key})
                     return {"coverage": coverage, "penalties": penalties,
@@ -1172,12 +1208,12 @@ class MainWindow(QMainWindow):
                 jobs.append(penalty_job)
         if jobs:
             log_event("scheduled jobs due", count=len(jobs))
-            def run_all():
+            def run_all(report):
                 result = None
                 for fn in jobs:
-                    result = fn()
+                    result = fn(report)
                 return result
-            self._start_job("Фоновая обработка…", run_all)
+            self._start_job("Фоновая обработка…", run_all, with_progress=True)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         if self.web_server:
