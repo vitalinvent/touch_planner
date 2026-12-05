@@ -6,6 +6,8 @@ from typing import Any
 
 import requests
 
+from event_log import log_event
+
 
 class AIError(RuntimeError):
     pass
@@ -25,11 +27,37 @@ class AIClient:
     def chat_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
         if not self.model:
             raise AIError("Не указана модель")
-        if self.provider == "ollama":
-            raw = self._ollama(system_prompt, user_prompt)
-        else:
-            raw = self._openai_compatible(system_prompt, user_prompt)
-        return self._parse_json(raw)
+        # Record the effective request configuration and exact prompts. Secrets
+        # (API key, web credentials) are deliberately excluded from the journal.
+        request_settings = {
+            "provider": self.provider,
+            "base_url": self.base_url,
+            "model": self.model,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "timeout_seconds": self.timeout,
+            "thinking": bool(self.settings.get("thinking", False)),
+            "api_key_configured": bool(self.api_key),
+            "response_format": "json_object",
+        }
+        log_event(
+            "AI request sent",
+            settings=request_settings,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        try:
+            if self.provider == "ollama":
+                raw = self._ollama(system_prompt, user_prompt)
+            else:
+                raw = self._openai_compatible(system_prompt, user_prompt)
+            log_event("AI raw response received", settings=request_settings, raw_response=raw)
+            parsed = self._parse_json(raw)
+            log_event("AI JSON parsed", settings=request_settings, parsed_response=parsed)
+            return parsed
+        except Exception as exc:
+            log_event("AI request failed", settings=request_settings, error=str(exc))
+            raise
 
     def _ollama(self, system_prompt: str, user_prompt: str) -> str:
         url = self.base_url

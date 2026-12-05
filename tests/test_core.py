@@ -181,14 +181,15 @@ class PlannerCoreTests(unittest.TestCase):
         planner = Planner(db)
         self.assertEqual(planner._hours_for_weekday(date(2026, 12, 4), db.get_settings()), 3.25)
 
-    def test_source_limit_is_clamped_to_at_least_four(self):
+    def test_source_limit_can_be_set_to_one(self):
         db = Database(Path(self.temp.name) / "source-min-four.sqlite3")
-        db.set_settings({"daily_source_limit": 1, "daily_min_tasks": 4, "daily_steps_per_global": 1})
+        db.set_settings({"daily_source_limit": 1, "daily_min_tasks": 4, "daily_steps_per_global": 1,
+                         "weekday_hours": [8.0] * 7})
         db.import_global_tasks([f"Topic {i}" for i in range(1, 10)], replace=True)
         planner = Planner(db)
         planner._client = lambda: FakeAI()
         daily = planner.generate_daily(date(2026, 12, 4))
-        self.assertEqual(daily["source_topics_selected"], 4)
+        self.assertEqual(daily["source_topics_selected"], 1)
 
     def test_v9_database_migrates_global_ai_analysis_columns_without_losing_task_id(self):
         path = Path(self.temp.name) / "old-global-schema.sqlite3"
@@ -284,6 +285,59 @@ class PlannerCoreTests(unittest.TestCase):
         self.assertEqual(result["added"], 0)
         self.assertEqual(len(result["tasks"]), 1)
         self.assertEqual(result["daily_hours_limit"], 0.5)
+
+    def test_live_penalty_recheck_does_not_count_other_tasks_still_in_progress(self):
+        today = date.today().isoformat()
+        self.db.ensure_daily_plan_row(today)
+        self.db.append_daily_tasks(today, [
+            {"text": "First task completed", "estimated_hours": 0.1},
+            {"text": "Second task still underway", "estimated_hours": 0.1},
+        ])
+        rows = self.db.daily_plan(today)["tasks"]
+        self.db.toggle_daily_task(rows[0]["id"])
+        result = self.planner.refresh_penalties(count_uncompleted=False)
+        self.assertEqual(result["updated"], 0)
+        self.assertEqual(self.db.penalty_tasks(include_ready=True), [])
+
+    def test_manual_daily_calculation_appends_to_existing_partial_day(self):
+        db = Database(Path(self.temp.name) / "manual-partial-day.sqlite3")
+        db.set_settings({"daily_min_tasks": 16, "daily_steps_per_global": 4,
+                         "daily_source_limit": 4, "weekday_hours": [2.0] * 7})
+        db.import_global_tasks([f"Topic {i}" for i in range(1, 10)], replace=True)
+        global_rows = db.global_tasks()
+        day = date(2026, 12, 5)
+        db.ensure_daily_plan_row(day.isoformat())
+        db.append_daily_tasks(day.isoformat(), [
+            {"text": f"Existing step {i}", "global_task_id": global_rows[i % 2]["id"],
+             "estimated_hours": 0.1} for i in range(7)
+        ])
+        planner = Planner(db)
+        planner._client = lambda: DecompositionTrackingAI()
+        result = planner.generate_daily(day, force=True)
+        self.assertGreater(result["added"], 0)
+        self.assertGreater(len(result["tasks"]), 7)
+        self.assertLessEqual(len(result["tasks"]), 16)
+        self.assertLessEqual(sum(float(x["estimated_hours"]) for x in result["tasks"]), 2.0 + 0.001)
+
+    def test_manual_daily_calculation_returns_reason_when_hour_budget_is_full(self):
+        db = Database(Path(self.temp.name) / "manual-cap-status.sqlite3")
+        db.set_settings({"daily_min_tasks": 16, "hours_per_day": 1.5,
+                         "weekday_hours": [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0]})
+        db.import_global_tasks(["Python", "Linux", "Docker", "Kubernetes"], replace=True)
+        day = date(2026, 12, 5)  # Saturday, two hours
+        db.ensure_daily_plan_row(day.isoformat())
+        db.append_daily_tasks(day.isoformat(), [
+            {"text": f"Existing task {i}", "estimated_hours": 0.3} for i in range(7)
+        ])
+        planner = Planner(db)
+        class MustNotCallAI:
+            def chat_json(self, *args, **kwargs):
+                raise AssertionError("AI must not run when there is no hour budget")
+        planner._client = lambda: MustNotCallAI()
+        result = planner.generate_daily(day, force=True)
+        self.assertEqual(result["added"], 0)
+        self.assertEqual(result["calculation_status"], "daily_hours_limit_reached")
+        self.assertIn("исчерпан", result["calculation_message"])
 
     def test_penalty_count_is_incremented_once_for_previous_day(self):
         today = date.today().isoformat()

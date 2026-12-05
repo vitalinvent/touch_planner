@@ -23,6 +23,16 @@ class WebPlannerTests(unittest.TestCase):
         self.assertIn(".footer{flex:0 0 auto;width:100%;max-width:100%", HTML)
         self.assertIn(".item{display:block;flex:0 0 auto;width:100%;max-width:100%", HTML)
 
+    def test_logs_are_inside_web_settings_and_not_top_navigation(self):
+        nav = HTML.split('<nav class="top">', 1)[1].split('</nav>', 1)[0]
+        self.assertNotIn("ЛОГИ", nav)
+        self.assertIn('id="logsDetails"', HTML)
+        self.assertIn("if(name==='settings'){fillSettings();loadLogs()}", HTML)
+
+    def test_web_settings_include_penalty_visibility_and_min_one_source(self):
+        self.assertIn('id="showPenalty"', HTML)
+        self.assertIn('for="sourceLimit">Глобальных тем за цикл (минимум 1)', HTML)
+
     def test_global_window_shows_ten_before_and_thirty_after_first_incomplete(self):
         tasks = [
             {"id": str(i), "text": f"task {i}", "coverage_pct": 100.0 if i < 15 else 0.0}
@@ -99,7 +109,15 @@ class WebPlannerTests(unittest.TestCase):
             db.ensure_daily_plan_row(today)
             db.append_daily_tasks(today, [{"global_task_id": db.global_tasks()[0]["id"], "text": "Прочитать раздел"}])
             task_id = db.daily_plan(today)["tasks"][0]["id"]
-            server = create_server(db, Planner(db), 0)
+            planner = Planner(db)
+            recheck_done = threading.Event()
+            recheck_arguments = []
+            def fake_penalty_recheck(count_uncompleted=True):
+                recheck_arguments.append(count_uncompleted)
+                recheck_done.set()
+                return {"updated": 0, "ready": 0, "ai_error": None}
+            planner.refresh_penalties = fake_penalty_recheck
+            server = create_server(db, planner, 0)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -125,10 +143,13 @@ class WebPlannerTests(unittest.TestCase):
                 self.assertEqual(toggle.status, 200)
                 self.assertTrue(result["ok"])
                 self.assertTrue(db.daily_plan(today)["tasks"][0]["completed"])
+                self.assertTrue(recheck_done.wait(2))
+                self.assertEqual(recheck_arguments, [False])
                 conn.request("POST", "/api/settings", json.dumps({
                     "search_prefix": "разбери ", "web_port": 8765,
                     "task_search_enabled": False, "ai_task_check_enabled": False,
-                    "daily_source_limit": 4, "daily_steps_per_global": 8,
+                    "daily_source_limit": 1, "daily_steps_per_global": 8,
+                    "show_penalty_tasks": False,
                     "weekday_hours": [1.0, 1.5, 2.0, 2.5, 3.0, 0.5, 0.75],
                 }), {"Content-Type": "application/json", "Cookie": cookie})
                 settings_response = conn.getresponse()
@@ -139,7 +160,8 @@ class WebPlannerTests(unittest.TestCase):
                 self.assertFalse(db.get_settings()["task_search_enabled"])
                 self.assertFalse(db.get_settings()["ai_task_check_enabled"])
                 self.assertEqual(db.get_settings()["weekday_hours"], [1.0, 1.5, 2.0, 2.5, 3.0, 0.5, 0.75])
-                self.assertEqual(db.get_settings()["daily_source_limit"], 4)
+                self.assertEqual(db.get_settings()["daily_source_limit"], 1)
+                self.assertFalse(db.get_settings()["show_penalty_tasks"])
                 conn.request("POST", "/api/import", "{}", {"Content-Type": "application/json", "Cookie": cookie})
                 removed_upload = conn.getresponse()
                 self.assertEqual(removed_upload.status, 404)

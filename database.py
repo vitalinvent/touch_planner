@@ -32,6 +32,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "daily_min_tasks": 24,  # legacy key; now used as the maximum task count per day
     "daily_steps_per_global": 8,  # maximum accepted subtasks; AI chooses the actual number
     "daily_source_limit": 4,
+    "show_penalty_tasks": True,
     "daily_max_tokens": 2048,
     "weekday_hours": [],  # empty means inherit the common hours_per_day value
     # Intelligent CSV comparison performance controls
@@ -553,7 +554,7 @@ class Database:
             query += " AND id NOT IN (" + ",".join("?" for _ in excluded) + ")"
             params.extend(excluded)
         query += " ORDER BY position, id LIMIT ?"
-        params.append(max(4, min(100, int(limit))))
+        params.append(max(1, min(100, int(limit))))
         with self.connection() as con:
             rows = con.execute(query, params).fetchall()
         return [dict(row) for row in rows]

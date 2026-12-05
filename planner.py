@@ -181,7 +181,7 @@ class Planner:
         threshold = float(settings.get("covered_threshold", 90))
         max_daily_tasks = max(4, min(100, int(settings.get("daily_min_tasks", 24))))
         max_subtasks_per_global = max(1, min(12, int(settings.get("daily_steps_per_global", 8))))
-        source_limit = max(4, min(100, int(settings.get("daily_source_limit", 4))))
+        source_limit = max(1, min(100, int(settings.get("daily_source_limit", 4))))
 
         existing = self.db.daily_plan(day_key)
         if existing is None or not existing.get("tasks"):
@@ -211,13 +211,43 @@ class Planner:
             existing["added"] = 0
             existing["source_topics_checked"] = 0
             existing["source_topics_selected"] = 0
+            existing["source_analysis"] = []
             existing["daily_hours_limit"] = hours_per_day
             existing["daily_task_limit"] = max_daily_tasks
+            existing["remaining_hours"] = remaining_hours
+            existing["remaining_slots"] = remaining_slots
+            existing["calculation_status"] = (
+                "daily_task_limit_reached" if remaining_slots <= 0 else "daily_hours_limit_reached"
+            )
+            existing["calculation_message"] = (
+                f"Лимит задач достигнут: {len(current_tasks)}/{max_daily_tasks}."
+                if remaining_slots <= 0 else
+                f"Лимит часов исчерпан: занято {used_hours:.2f}/{hours_per_day:.2f} ч."
+            )
+            log_event("daily calculation skipped: limits reached", date=day_key,
+                      reason=existing["calculation_status"], task_count=len(current_tasks),
+                      task_limit=max_daily_tasks, used_hours=round(used_hours, 3),
+                      hours_limit=hours_per_day, remaining_hours=round(remaining_hours, 3))
             return existing
 
         parents_in_day = {str(x.get("global_task_id")) for x in current_tasks if x.get("global_task_id")}
         # SQL applies ORDER BY/LIMIT so the whole 600+ row list is not loaded or traversed.
         selected_sources = self.db.eligible_global_tasks(threshold, parents_in_day, source_limit)
+        if not selected_sources:
+            status = "no_eligible_global_topics"
+            message = "Нет доступных глобальных тем ниже порога покрытия для добавления в день."
+            if progress:
+                progress(message)
+            log_event("daily calculation skipped: no eligible topics", date=day_key,
+                      coverage_threshold=threshold, excluded_parent_ids=sorted(parents_in_day),
+                      source_limit=source_limit)
+            existing.update({
+                "added": 0, "source_topics_checked": 0, "source_topics_selected": 0,
+                "daily_hours_limit": hours_per_day, "daily_task_limit": max_daily_tasks,
+                "remaining_hours": remaining_hours, "remaining_slots": remaining_slots,
+                "calculation_status": status, "calculation_message": message,
+            })
+            return existing
         generated: list[dict[str, Any]] = []
         ai_errors: list[str] = []
         completed_texts = [x["text"] for x in self.db.completed_materials(limit=150)]
@@ -294,6 +324,20 @@ max_daily_tasks_available и max_subtasks_per_global. Сумма estimated_hours
             )
             added_for_parent = 0
             analysis_saved = False
+            request_settings = {
+                "provider": settings.get("provider"), "base_url": settings.get("base_url"),
+                "model": settings.get("model"), "temperature": settings.get("temperature"),
+                "thinking": settings.get("thinking"), "timeout": settings.get("timeout"),
+                "max_tokens": settings.get("daily_max_tokens"), "weekday": weekday_name,
+                "daily_hours_limit": hours_per_day, "remaining_hours": remaining_hours,
+                "daily_task_limit": max_daily_tasks, "remaining_slots": remaining_slots,
+                "max_subtasks_per_global": max_subtasks_per_global, "source_limit": source_limit,
+            }
+            log_event("daily AI prompt sent", date=day_key, parent_id=str(parent["id"]),
+                      topic=topic, settings=request_settings,
+                      system_prompt=system_prompt, user_prompt=prompt)
+            if progress:
+                progress(f"Отправлен AI-запрос · {topic} · настройки {self._json(request_settings)}")
             try:
                 result = client.chat_json(system_prompt, prompt)
                 if not isinstance(result, dict):
@@ -404,6 +448,16 @@ max_daily_tasks_available и max_subtasks_per_global. Сумма estimated_hours
         plan["source_analysis"] = source_analysis
         plan["daily_hours_limit"] = hours_per_day
         plan["daily_task_limit"] = max_daily_tasks
+        plan["remaining_hours"] = max(0.0, hours_per_day - used_hours - sum(float(x["estimated_hours"]) for x in generated))
+        plan["remaining_slots"] = max(0, max_daily_tasks - len(current_tasks) - len(generated))
+        plan["calculation_status"] = "tasks_added" if generated else "no_tasks_fit_remaining_limits"
+        plan["calculation_message"] = (
+            f"Добавлено {len(generated)} задач. Остаток: {plan['remaining_slots']} слотов и "
+            f"{plan['remaining_hours']:.2f} ч."
+            if generated else
+            f"AI не предложил действия в остатке {remaining_hours:.2f} ч / {remaining_slots} слотов; "
+            "дневные ограничения не превышены."
+        )
         return plan
 
     def _weekly_task_ids_with_daily_history(self, weekly_tasks: list[dict[str, Any]]) -> set[int]:
@@ -600,10 +654,15 @@ max_daily_tasks_available и max_subtasks_per_global. Сумма estimated_hours
         self.db.update_global_coverage(updates)
         return {"updated": len(updates), "ai_error": ai_error}
 
-    def refresh_penalties(self) -> dict[str, Any]:
-        """Count the current day's unfinished actions and mark mastered penalties ready."""
+    def refresh_penalties(self, count_uncompleted: bool = True) -> dict[str, Any]:
+        """Update penalty counters (optionally) and immediately re-check mastered penalties.
+
+        Daily scheduled runs count unfinished tasks. A live task toggle must only
+        re-evaluate readiness; it must not penalize all the other tasks still in
+        progress for the current day.
+        """
         count_date = date.today().isoformat()
-        missed = self.db.uncompleted_daily_tasks_for_date(count_date)
+        missed = self.db.uncompleted_daily_tasks_for_date(count_date) if count_uncompleted else []
         existing_all = self.db.penalty_tasks(include_ready=True)
         match_threshold = float(self._settings().get("semantic_match_threshold", 75)) / 100.0
         updated_count = 0
@@ -621,7 +680,8 @@ max_daily_tasks_available и max_subtasks_per_global. Сумма estimated_hours
 
         pending_penalties = self.db.penalty_tasks(include_ready=False)
         if not pending_penalties:
-            return {"updated": updated_count, "ready": 0, "ai_error": None}
+            return {"updated": updated_count, "ready": 0, "ai_error": None,
+                    "counted_uncompleted": count_uncompleted}
         if not bool(self._settings().get("ai_task_check_enabled", True)):
             return {"updated": updated_count, "ready": 0, "ai_error": None, "ai_disabled": True}
         completed = self.db.completed_materials(limit=250)
@@ -659,7 +719,8 @@ max_daily_tasks_available и max_subtasks_per_global. Сумма estimated_hours
 
         for pid in ready_ids:
             self.db.set_penalty_ready(pid, True)
-        return {"updated": updated_count, "ready": len(ready_ids), "ai_error": ai_error}
+        return {"updated": updated_count, "ready": len(ready_ids), "ai_error": ai_error,
+                "counted_uncompleted": count_uncompleted}
 
     @staticmethod
     def _json(value: Any) -> str:
