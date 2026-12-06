@@ -1060,12 +1060,42 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Расчёт дня", "Сначала загрузите общий список задач.")
             return
         settings = self.db.get_settings()
+        task_limit = max(4, min(100, int(settings.get("daily_min_tasks", 24))))
+        hour_limit = self.planner._hours_for_weekday(today, settings)
+        preview = self.db.preview_daily_trim(today.isoformat(), task_limit, hour_limit)
+        if preview["removed_count"]:
+            examples = "\n".join(
+                f"• {item['text'][:100]} ({float(item['estimated_hours']):.2f} ч)"
+                for item in preview["removed_tasks"][:5]
+            )
+            if preview["removed_count"] > 5:
+                examples += f"\n… и ещё {preview['removed_count'] - 5}"
+            completed_warning = (
+                "\nВНИМАНИЕ: даже после удаления невыполненных пунктов выполненные задачи всё ещё могут "
+                "превышать один из лимитов. Они сохраняются и не удаляются.\n"
+                if preview["completed_tasks_prevent_limit"] else ""
+            )
+            answer = QMessageBox.question(
+                self, "Перерасчёт дневного списка",
+                f"Дневной список превышает настройки.\n\n"
+                f"Будет удалено невыполненных задач: {preview['removed_count']}.\n"
+                f"Останется: {preview['remaining_count']} задач, {preview['remaining_hours']:.2f} ч.\n\n"
+                f"Удаляемые задачи (с конца списка):\n{examples}\n"
+                f"{completed_warning}\nВыполненные задачи не удаляются. Продолжить перерасчёт?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                log_event("manual daily recalculation cancelled by user", date=today.isoformat(),
+                          proposed_remove=preview["removed_count"])
+                return
         log_event("manual daily calculation requested", date=today.isoformat(),
-                  daily_task_limit=settings.get("daily_min_tasks"),
-                  weekday_hours=settings.get("weekday_hours"), hours_per_day=settings.get("hours_per_day"),
-                  source_limit=settings.get("daily_source_limit"), steps_cap=settings.get("daily_steps_per_global"))
+                  daily_task_limit=task_limit, weekday_hours=settings.get("weekday_hours"),
+                  hours_per_day=settings.get("hours_per_day"), effective_hours=hour_limit,
+                  source_limit=settings.get("daily_source_limit"), steps_cap=settings.get("daily_steps_per_global"),
+                  proposed_remove=preview["removed_count"])
         def run(report):
-            result = self.planner.generate_daily(today, force=True, progress=report)
+            result = self.planner.generate_daily(today, force=True, progress=report, recalculate=True)
             result["manual_trigger"] = True
             return result
         self.show_daily_view(run_fill=False)
@@ -1108,7 +1138,8 @@ class MainWindow(QMainWindow):
                 plan_tasks = result.get("tasks", [])
                 plan_hours = sum(float(x.get("estimated_hours", 0.25)) for x in plan_tasks)
                 self.penalty_footer.set_status(
-                    f"Дневной план · добавлено {result.get('added', 0)} · "
+                    f"Дневной план · удалено лишних {result.get('removed_excess_count', 0)} · "
+                    f"добавлено {result.get('added', 0)} · "
                     f"источников {result.get('source_topics_checked', 0)}/{result.get('source_topics_selected', 0)} · "
                     f"задач {len(plan_tasks)}/{result.get('daily_task_limit', 0)} · "
                     f"{plan_hours:.2f}/{float(result.get('daily_hours_limit', 0)):.2f} ч · "

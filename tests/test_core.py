@@ -319,6 +319,81 @@ class PlannerCoreTests(unittest.TestCase):
         self.assertLessEqual(len(result["tasks"]), 16)
         self.assertLessEqual(sum(float(x["estimated_hours"]) for x in result["tasks"]), 2.0 + 0.001)
 
+    def test_daily_trim_removes_uncompleted_tail_tasks_and_preserves_completed_progress(self):
+        db = Database(Path(self.temp.name) / "daily-trim-count.sqlite3")
+        db.import_global_tasks(["Python foundations"], replace=True)
+        parent = db.global_tasks()[0]
+        day = date(2026, 12, 6).isoformat()
+        db.ensure_daily_plan_row(day)
+        db.append_daily_tasks(day, [
+            {"text": f"Step {i}", "global_task_id": parent["id"], "estimated_hours": 0.1}
+            for i in range(6)
+        ])
+        original = db.daily_plan(day)["tasks"]
+        db.toggle_daily_task(original[0]["id"])
+
+        preview = db.preview_daily_trim(day, max_tasks=4, max_hours=8.0)
+        self.assertEqual(preview["removed_count"], 2)
+        self.assertEqual([x["id"] for x in preview["removed_tasks"]],
+                         [original[5]["id"], original[4]["id"]])
+
+        result = db.trim_daily_plan_to_limits(day, max_tasks=4, max_hours=8.0)
+        remaining = db.daily_plan(day)["tasks"]
+        updated_parent = db.global_tasks()[0]
+        self.assertEqual(result["removed_count"], 2)
+        self.assertEqual(len(remaining), 4)
+        self.assertTrue(remaining[0]["completed"])
+        self.assertEqual(updated_parent["child_task_ids"], ",".join(str(x["id"]) for x in remaining))
+        self.assertEqual(updated_parent["completed_child_task_ids"], str(original[0]["id"]))
+
+    def test_daily_trim_removes_tail_until_weekday_hour_budget_fits(self):
+        db = Database(Path(self.temp.name) / "daily-trim-hours.sqlite3")
+        day = date(2026, 12, 6).isoformat()
+        db.ensure_daily_plan_row(day)
+        db.append_daily_tasks(day, [
+            {"text": f"Half hour step {i}", "estimated_hours": 0.5} for i in range(4)
+        ])
+        result = db.trim_daily_plan_to_limits(day, max_tasks=10, max_hours=1.0)
+        remaining = db.daily_plan(day)["tasks"]
+        self.assertEqual(result["removed_count"], 2)
+        self.assertEqual([x["text"] for x in remaining], ["Half hour step 0", "Half hour step 1"])
+        self.assertAlmostEqual(sum(x["estimated_hours"] for x in remaining), 1.0)
+
+    def test_daily_trim_never_deletes_completed_tasks_even_if_they_exceed_limits(self):
+        db = Database(Path(self.temp.name) / "daily-trim-completed.sqlite3")
+        day = date(2026, 12, 6).isoformat()
+        db.ensure_daily_plan_row(day)
+        db.append_daily_tasks(day, [{"text": f"Done {i}", "estimated_hours": 0.5} for i in range(5)])
+        for task in db.daily_plan(day)["tasks"]:
+            db.toggle_daily_task(task["id"])
+        result = db.trim_daily_plan_to_limits(day, max_tasks=4, max_hours=1.0)
+        self.assertEqual(result["removed_count"], 0)
+        self.assertTrue(result["completed_tasks_prevent_limit"])
+        self.assertEqual(len(db.daily_plan(day)["tasks"]), 5)
+
+    def test_manual_recalculation_trims_excess_tasks_before_recomputing(self):
+        db = Database(Path(self.temp.name) / "daily-recalculate-trim.sqlite3")
+        db.set_settings({"daily_min_tasks": 4, "daily_source_limit": 1,
+                         "weekday_hours": [8.0] * 7})
+        db.import_global_tasks(["Python foundations", "Linux basics", "Docker basics"], replace=True)
+        parent = db.global_tasks()[0]
+        day = date(2026, 12, 6)
+        db.ensure_daily_plan_row(day.isoformat())
+        db.append_daily_tasks(day.isoformat(), [
+            {"text": f"Existing step {i}", "global_task_id": parent["id"], "estimated_hours": 0.1}
+            for i in range(6)
+        ])
+        before = db.daily_plan(day.isoformat())["tasks"]
+        db.toggle_daily_task(before[0]["id"])
+        planner = Planner(db)
+        planner._client = lambda: FakeAI()
+        result = planner.generate_daily(day, force=True, recalculate=True)
+        after = db.daily_plan(day.isoformat())["tasks"]
+        self.assertEqual(result["removed_excess_count"], 2)
+        self.assertEqual(len(after), 4)
+        self.assertTrue(after[0]["completed"])
+        self.assertEqual(after[0]["text"], before[0]["text"])
+
     def test_manual_daily_calculation_returns_reason_when_hour_budget_is_full(self):
         db = Database(Path(self.temp.name) / "manual-cap-status.sqlite3")
         db.set_settings({"daily_min_tasks": 16, "hours_per_day": 1.5,

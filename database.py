@@ -682,6 +682,110 @@ class Database:
             ).fetchall()
         return {"id": plan["id"], "date": plan["plan_date"], "tasks": [dict(x) for x in tasks]}
 
+    @staticmethod
+    def _daily_trim_selection(
+        tasks: list[dict[str, Any]], max_tasks: int, max_hours: float
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
+        """Choose unfinished tail rows to remove until count and hours fit."""
+        max_tasks = max(1, int(max_tasks))
+        max_hours = max(0.0, float(max_hours))
+        kept = list(tasks)
+        removed: list[dict[str, Any]] = []
+        total_hours = sum(max(0.05, float(x.get("estimated_hours", 0.25))) for x in kept)
+        for task in reversed(tasks):
+            if len(kept) <= max_tasks and total_hours <= max_hours + 0.001:
+                break
+            if bool(task.get("completed")):
+                continue
+            kept.remove(task)
+            removed.append(task)
+            total_hours -= max(0.05, float(task.get("estimated_hours", 0.25)))
+        return kept, removed, max(0.0, total_hours)
+
+    def preview_daily_trim(self, plan_date: str, max_tasks: int, max_hours: float) -> dict[str, Any]:
+        """Read-only preview for the confirmation dialog before manual recalculation."""
+        plan = self.daily_plan(plan_date) or {"tasks": []}
+        kept, removed, remaining_hours = self._daily_trim_selection(plan.get("tasks", []), max_tasks, max_hours)
+        kept_hours = sum(max(0.05, float(x.get("estimated_hours", 0.25))) for x in kept)
+        completed_block = len(kept) > max_tasks or kept_hours > float(max_hours) + 0.001
+        return {
+            "removed_count": len(removed),
+            "removed_tasks": [{"id": int(x["id"]), "text": str(x["text"]),
+                               "estimated_hours": float(x.get("estimated_hours", 0.25))} for x in removed],
+            "remaining_count": len(kept),
+            "remaining_hours": remaining_hours,
+            "completed_tasks_prevent_limit": completed_block,
+            "max_tasks": int(max_tasks),
+            "max_hours": float(max_hours),
+        }
+
+    def trim_daily_plan_to_limits(self, plan_date: str, max_tasks: int, max_hours: float) -> dict[str, Any]:
+        """Remove only unfinished tail tasks until the current day fits both limits.
+
+        Completed work is immutable and is never deleted. Removed task IDs are
+        detached from their global topic's child/completed ID lists so progress
+        percentages remain internally consistent.
+        """
+        with self.connection() as con:
+            plan = con.execute("SELECT id FROM daily_plans WHERE plan_date=?", (plan_date,)).fetchone()
+            if not plan:
+                return {"removed_count": 0, "removed_tasks": [], "remaining_count": 0,
+                        "remaining_hours": 0.0, "completed_tasks_prevent_limit": False}
+            rows = con.execute(
+                """SELECT id, global_task_id, weekly_task_id, text, position, estimated_hours,
+                          completed, completed_at, rolled_forward, source_daily_id
+                   FROM daily_tasks WHERE plan_id=? ORDER BY position, id""",
+                (int(plan["id"]),),
+            ).fetchall()
+            tasks = [dict(x) for x in rows]
+            kept, removed, remaining_hours = self._daily_trim_selection(tasks, max_tasks, max_hours)
+            if not removed:
+                return {
+                    "removed_count": 0, "removed_tasks": [], "remaining_count": len(kept),
+                    "remaining_hours": remaining_hours,
+                    "completed_tasks_prevent_limit": (
+                        len(kept) > int(max_tasks) or remaining_hours > float(max_hours) + 0.001
+                    ),
+                }
+
+            removed_ids = [int(x["id"]) for x in removed]
+            by_global: dict[str, list[str]] = {}
+            for row in removed:
+                if row.get("global_task_id"):
+                    by_global.setdefault(str(row["global_task_id"]), []).append(str(row["id"]))
+            for global_id, ids_to_remove in by_global.items():
+                parent = con.execute(
+                    "SELECT child_task_ids, completed_child_task_ids FROM global_tasks WHERE id=?",
+                    (global_id,),
+                ).fetchone()
+                if not parent:
+                    continue
+                removed_set = set(ids_to_remove)
+                all_ids = [x for x in str(parent["child_task_ids"] or "").split(",") if x and x not in removed_set]
+                done_ids = [x for x in str(parent["completed_child_task_ids"] or "").split(",")
+                            if x and x in set(all_ids)]
+                coverage = len(set(done_ids).intersection(all_ids)) * 100.0 / len(all_ids) if all_ids else 0.0
+                con.execute(
+                    "UPDATE global_tasks SET child_task_ids=?, completed_child_task_ids=?, coverage_pct=? WHERE id=?",
+                    (",".join(all_ids), ",".join(done_ids), coverage, global_id),
+                )
+            con.executemany("DELETE FROM daily_tasks WHERE id=?", [(x,) for x in removed_ids])
+            for position, row in enumerate(kept):
+                con.execute("UPDATE daily_tasks SET position=? WHERE id=?", (position, int(row["id"])))
+
+            kept_hours = sum(max(0.05, float(x.get("estimated_hours", 0.25))) for x in kept)
+            blocked = len(kept) > int(max_tasks) or kept_hours > float(max_hours) + 0.001
+            return {
+                "removed_count": len(removed),
+                "removed_tasks": [{"id": int(x["id"]), "text": str(x["text"]),
+                                    "estimated_hours": float(x.get("estimated_hours", 0.25))} for x in removed],
+                "remaining_count": len(kept),
+                "remaining_hours": kept_hours,
+                "completed_tasks_prevent_limit": blocked,
+                "max_tasks": int(max_tasks),
+                "max_hours": float(max_hours),
+            }
+
     def overdue_daily_tasks(self, before_date: str) -> list[dict[str, Any]]:
         with self.connection() as con:
             rows = con.execute(

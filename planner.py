@@ -173,7 +173,9 @@ class Planner:
         except (TypeError, ValueError):
             return default_hours
 
-    def generate_daily(self, target_day: date, force: bool = False, progress=None) -> dict[str, Any]:
+    def generate_daily(
+        self, target_day: date, force: bool = False, progress=None, recalculate: bool = False
+    ) -> dict[str, Any]:
         """Analyze a small slice of global topics and decompose within strict daily limits."""
         day_key = target_day.isoformat()
         settings = self._settings()
@@ -197,6 +199,25 @@ class Planner:
             self.db.mark_rolled_forward([int(x["id"]) for x in overdue])
             existing = self.db.daily_plan(day_key) or {"tasks": []}
 
+        trim_result = {
+            "removed_count": 0, "removed_tasks": [], "remaining_count": len(existing.get("tasks", [])),
+            "remaining_hours": 0.0, "completed_tasks_prevent_limit": False,
+        }
+        if recalculate:
+            trim_result = self.db.trim_daily_plan_to_limits(day_key, max_daily_tasks, hours_per_day)
+            existing = self.db.daily_plan(day_key) or {"date": day_key, "tasks": []}
+            if trim_result["removed_count"]:
+                log_event(
+                    "manual daily recalculation removed excess tasks", date=day_key,
+                    removed_count=trim_result["removed_count"], removed_tasks=trim_result["removed_tasks"],
+                    remaining_count=trim_result["remaining_count"], remaining_hours=trim_result["remaining_hours"],
+                    daily_task_limit=max_daily_tasks, daily_hours_limit=hours_per_day,
+                )
+                if progress:
+                    progress(
+                        f"Перерасчёт дня · удалено лишних невыполненных задач {trim_result['removed_count']} · "
+                        f"осталось {trim_result['remaining_count']} задач · {trim_result['remaining_hours']:.2f} ч"
+                    )
         current_tasks = existing.get("tasks", [])
         used_hours = sum(max(0.05, float(x.get("estimated_hours", 0.25))) for x in current_tasks)
         remaining_hours = max(0.0, hours_per_day - used_hours)
@@ -224,6 +245,9 @@ class Planner:
                 if remaining_slots <= 0 else
                 f"Лимит часов исчерпан: занято {used_hours:.2f}/{hours_per_day:.2f} ч."
             )
+            if trim_result["completed_tasks_prevent_limit"]:
+                existing["calculation_message"] += " Выполненные задачи сохранены и не удалялись."
+            existing["removed_excess_count"] = trim_result["removed_count"]
             log_event("daily calculation skipped: limits reached", date=day_key,
                       reason=existing["calculation_status"], task_count=len(current_tasks),
                       task_limit=max_daily_tasks, used_hours=round(used_hours, 3),
@@ -245,6 +269,8 @@ class Planner:
                 "added": 0, "source_topics_checked": 0, "source_topics_selected": 0,
                 "daily_hours_limit": hours_per_day, "daily_task_limit": max_daily_tasks,
                 "remaining_hours": remaining_hours, "remaining_slots": remaining_slots,
+                "removed_excess_count": trim_result["removed_count"],
+                "removed_excess_tasks": trim_result["removed_tasks"],
                 "calculation_status": status, "calculation_message": message,
             })
             return existing
@@ -450,6 +476,8 @@ max_daily_tasks_available и max_subtasks_per_global. Сумма estimated_hours
         plan["daily_task_limit"] = max_daily_tasks
         plan["remaining_hours"] = max(0.0, hours_per_day - used_hours - sum(float(x["estimated_hours"]) for x in generated))
         plan["remaining_slots"] = max(0, max_daily_tasks - len(current_tasks) - len(generated))
+        plan["removed_excess_count"] = trim_result["removed_count"]
+        plan["removed_excess_tasks"] = trim_result["removed_tasks"]
         plan["calculation_status"] = "tasks_added" if generated else "no_tasks_fit_remaining_limits"
         plan["calculation_message"] = (
             f"Добавлено {len(generated)} задач. Остаток: {plan['remaining_slots']} слотов и "
