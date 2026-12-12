@@ -73,6 +73,8 @@ class SettingsDialog(QDialog):
         self.minimum = self._spin(settings, "daily_min_tasks", 4, 100, 24)
         self.steps = self._spin(settings, "daily_steps_per_global", 1, 12, 8)
         self.daily_sources = self._spin(settings, "daily_source_limit", 1, 100, 4)
+        self.csv_insert_start_row = self._spin(settings, "csv_insert_start_row", 1, 1000000, 1)
+        self.csv_insert_skip_rows = self._spin(settings, "csv_insert_skip_rows", 0, 1000000, 3)
         self.top_height = self._spin(settings, "top_button_height", 44, 180, 72)
         self.global_item_height = self._spin(settings, "global_item_height", 25, 180, 35)
         self.daily_item_height = self._spin(settings, "daily_item_height", 25, 180, 35)
@@ -94,6 +96,8 @@ class SettingsDialog(QDialog):
             ("Максимум задач в дневном списке", self.minimum),
             ("Максимум дневных шагов от одной глобальной темы (AI выбирает количество)", self.steps),
             ("Глобальных тем для дневной декомпозиции (минимум 1)", self.daily_sources),
+            ("CSV: номер строки для первой вставки (с 1)", self.csv_insert_start_row),
+            ("CSV: пропускать существующих строк между вставками", self.csv_insert_skip_rows),
             ("Высота верхних кнопок, px", self.top_height),
             ("Высота строк общего списка, px", self.global_item_height),
             ("Высота строк дневного списка, px", self.daily_item_height),
@@ -404,6 +408,8 @@ class SettingsDialog(QDialog):
             "task_font_size": self.font_size.value(), "covered_threshold": self.covered.value(),
             "semantic_match_threshold": self.match.value(), "daily_min_tasks": self.minimum.value(),
             "daily_steps_per_global": self.steps.value(), "daily_source_limit": self.daily_sources.value(),
+            "csv_insert_start_row": self.csv_insert_start_row.value(),
+            "csv_insert_skip_rows": self.csv_insert_skip_rows.value(),
             "compare_mode": self.compare_mode.currentData(), "compare_candidates": self.compare_candidates.value(),
             "compare_batch_size": self.compare_batch.value(), "compare_parallel": self.compare_parallel.value(),
             "compare_thinking": self.compare_thinking.isChecked(), "compare_max_tokens": self.compare_tokens.value(),
@@ -855,6 +861,7 @@ class MainWindow(QMainWindow):
         self.csv_menu = QMenu(self.csv_btn)
         self.csv_menu.addAction("Загрузить CSV: заменить / добавить", self.import_csv)
         self.csv_menu.addAction("Загрузить обновлённый список: вставить подпункты", self.import_updated_csv)
+        self.csv_menu.addAction("Загрузить CSV: вставить равномерно через N строк", self.import_spaced_csv)
         self.csv_menu.addAction("Интеллектуальная загрузка: только непересекающиеся задачи", self.import_intelligent_csv)
         self.csv_menu.addSeparator()
         self.csv_menu.addAction("Выгрузить общий список в CSV…", self.export_global_csv)
@@ -1283,6 +1290,43 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             log_event("global CSV export failed", path=path, error=str(exc))
             QMessageBox.warning(self, "Ошибка выгрузки", str(exc))
+
+    def import_spaced_csv(self) -> None:
+        """Insert each CSV row at a configurable interval in the global list."""
+        if self._running_jobs:
+            QMessageBox.information(self, "Планировщик", "Дождитесь завершения текущей фоновой операции.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Вставить CSV через заданное число строк", "", "CSV (*.csv);;Все файлы (*)"
+        )
+        if not path:
+            return
+        try:
+            tasks = read_tasks_csv(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "CSV", f"Не удалось прочитать файл:\n{exc}")
+            return
+        if not tasks:
+            QMessageBox.information(self, "CSV", "В файле не найдены строки задач.")
+            return
+        settings = self.db.get_settings()
+        start = max(1, int(settings.get("csv_insert_start_row", 1)))
+        skip = max(0, int(settings.get("csv_insert_skip_rows", 3)))
+        try:
+            result = self.db.insert_global_tasks_spaced(tasks, start_row=start, skip_rows=skip)
+        except Exception as exc:
+            log_event("CSV spaced insertion failed", path=path, error=str(exc))
+            QMessageBox.warning(self, "Вставка CSV", f"Ошибка вставки:\n{exc}")
+            return
+        log_event("CSV spaced insertion from file", path=path, rows=len(tasks), **result)
+        self.show_global_view()
+        QMessageBox.information(
+            self, "Вставка завершена",
+            f"Добавлено строк: {result['added']}\n"
+            f"Первая вставка: позиция {result['start_row']}\n"
+            f"Пропуск существующих строк между вставками: {result['skip_rows']}"
+        )
+        self.ensure_initial_plans()
 
     def import_updated_csv(self) -> None:
         """Insert new details from an updated CSV after the matching root topic."""

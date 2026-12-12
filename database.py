@@ -33,6 +33,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "daily_steps_per_global": 8,  # maximum accepted subtasks; AI chooses the actual number
     "daily_source_limit": 4,
     "show_penalty_tasks": True,
+    # Spaced insertion for CSV uploads: 1-based first target row and count of
+    # existing rows to leave between consecutive imported rows.
+    "csv_insert_start_row": 1,
+    "csv_insert_skip_rows": 3,
     "daily_max_tokens": 2048,
     "weekday_hours": [],  # empty means inherit the common hours_per_day value
     # Intelligent CSV comparison performance controls
@@ -322,6 +326,47 @@ class Database:
                 position += 1
                 inserted += 1
         return inserted
+
+    def insert_global_tasks_spaced(
+        self, tasks: Iterable[str], start_row: int = 1, skip_rows: int = 3
+    ) -> dict[str, int]:
+        """Insert every non-empty imported row at regular intervals in the global list.
+
+        ``start_row`` is 1-based and identifies the position of the first imported
+        row. ``skip_rows`` is the number of existing rows left between two imported
+        rows. For example start=2, skip=2 yields: existing-1, imported-1,
+        existing-2, existing-3, imported-2, ...
+        """
+        incoming = [str(x).strip() for x in tasks if str(x).strip()]
+        if not incoming:
+            return {"added": 0, "start_row": max(1, int(start_row)),
+                    "skip_rows": max(0, int(skip_rows))}
+        import uuid
+        now = datetime.now().isoformat(timespec="seconds")
+        start = max(1, int(start_row))
+        skip = max(0, int(skip_rows))
+        with self.connection() as con:
+            rows = [dict(row) for row in con.execute(
+                "SELECT id, text, position FROM global_tasks ORDER BY position, id"
+            ).fetchall()]
+            insert_at = min(start - 1, len(rows))
+            for raw in incoming:
+                task_id = uuid.uuid4().hex
+                parsed = _parse_structured_task(raw)
+                new_row = {"id": task_id, "text": raw,
+                           "position": insert_at,
+                           "display_code": parsed[0] if parsed else "",
+                           "parent_id": None}
+                rows.insert(insert_at, new_row)
+                insert_at += skip + 1
+            for position, row in enumerate(rows):
+                con.execute(
+                    "INSERT INTO global_tasks(id,text,position,coverage_pct,display_code,parent_id,created_at) "
+                    "VALUES(?,?,?,0,?,?,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position",
+                    (row["id"], row["text"], position, row.get("display_code", ""),
+                     row.get("parent_id"), now),
+                )
+        return {"added": len(incoming), "start_row": start, "skip_rows": skip}
 
     def merge_updated_global_tasks(self, tasks: Iterable[str]) -> dict[str, int]:
         """Merge an updated CSV, placing unseen detailed rows under matching source topics.

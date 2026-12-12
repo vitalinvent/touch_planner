@@ -81,6 +81,28 @@ class PlannerCoreTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_spaced_csv_insertion_uses_configured_start_and_skip_count(self):
+        db = Database(Path(self.temp.name) / "spaced-import.sqlite3")
+        db.import_global_tasks([f"Existing {i}" for i in range(1, 8)], replace=True)
+        result = db.insert_global_tasks_spaced(
+            ["Imported A", "Imported B", "Imported C"], start_row=2, skip_rows=2
+        )
+        self.assertEqual(result, {"added": 3, "start_row": 2, "skip_rows": 2})
+        self.assertEqual([x["text"] for x in db.global_tasks()], [
+            "Existing 1", "Imported A", "Existing 2", "Existing 3",
+            "Imported B", "Existing 4", "Existing 5", "Imported C",
+            "Existing 6", "Existing 7",
+        ])
+
+    def test_spaced_csv_insertion_appends_when_start_row_is_after_end(self):
+        db = Database(Path(self.temp.name) / "spaced-import-append.sqlite3")
+        db.import_global_tasks(["Existing A", "Existing B"], replace=True)
+        result = db.insert_global_tasks_spaced(["New A", "New B"], start_row=100, skip_rows=0)
+        self.assertEqual(result["added"], 2)
+        self.assertEqual([x["text"] for x in db.global_tasks()], [
+            "Existing A", "Existing B", "New A", "New B"
+        ])
+
     def test_week_and_day_generation(self):
         today = date(2026, 11, 30)  # Monday
         weekly = self.planner.generate_weekly(week_start_for(today))
